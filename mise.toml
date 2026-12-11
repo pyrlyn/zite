@@ -1,0 +1,36 @@
+# Toolchain pins for Zite. Every tool used by the build, tests, CI or helper
+# scripts is pinned here and listed in docs/toolchain.md.
+# New tools are added only by the milestone that first needs them.
+
+[tools]
+zig = "0.17.1"
+python = "3.14.11"
+cue = "0.18.0"
+
+[tasks.build]
+description = "Build the Zite library"
+run = "zig build"
+
+[tasks.test]
+description = "Run all Zig unit tests"
+run = "zig build test --summary all"
+
+[tasks."fmt"]
+description = "Format Zig and CUE sources in place"
+run = ["zig fmt build.zig build.zig.zon src", "cue fmt ./ci/cue"]
+
+[tasks."fmt:check"]
+description = "Fail if any Zig or CUE source is not formatted"
+run = ["zig fmt --check build.zig build.zig.zon src", "cue fmt --check ./ci/cue"]
+
+[tasks."ci:gen"]
+description = "Regenerate .github/workflows from the CUE sources in ci/cue"
+run = "python3 scripts/ci_gen.py"
+
+[tasks."ci:check"]
+description = "Fail if .github/workflows is out of date with ci/cue"
+run = "python3 scripts/ci_gen.py --check"
+
+[tasks.ci]
+description = "Run every check CI runs, locally"
+depends = ["fmt:check", "ci:check", "test"]
