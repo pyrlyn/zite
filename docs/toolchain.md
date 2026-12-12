@@ -38,7 +38,11 @@ These will be pinned by the milestone that needs them, not before:
 
 ## Zig package dependencies
 
-None. `build.zig.zon` declares no dependencies.
+| Package | Version | Source | License | Used for |
+| --- | --- | --- | --- | --- |
+| `lmdb` | 0.9.36 (tag `LMDB_0.9.36`) | https://github.com/LMDB/lmdb (official mirror of the OpenLDAP repository), pinned by hash in `build.zig.zon` | OpenLDAP Public License 2.8 | LMDB Engine (src/storage/lmdb.zig); compiled from C. Optional: `-Dlmdb=false` drops it |
+
+The package is fetched into `zig-pkg/` (git-ignored) on first build.
 
 ## Python package dependencies
 

@@ -50,7 +50,7 @@ Split into PRs:
 | --- | --- | --- |
 | `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ☑ merged (#2) |
 | `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ◐ in review |
-| `m1/storage-api` | `src/storage/api.zig` engine vtable | ☐ |
+| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints. Open: ZID overflow pages, page merge on delete, faster page checksums | ◐ in review |
 | `m1/btree` | `storage-rel` B+tree: insert, delete, seek, range scan, property tests | ☐ |
 | `m1/coverage` | Coverage job in CI | ☐ |
 
@@ -654,6 +654,7 @@ Resolved questions move to *Decisions* below.
 | Date | Decision | Notes |
 | --- | --- | --- |
 | 2026-12-12 | License: MIT | Confirmed by the owner on PR #1. |
+| 2026-12-12 | Storage: LMDB Engine is the primary key-value store; the ZID Engine (own B+tree over the pager and WAL) is the fallback, behind one interface | Owner decision after the LMDB vs own-engine study. LMDB 0.9.36 is the only new dependency. Benchmarks in bench/results. |
 | 2026-12-12 | Concurrency: single writer, many snapshot readers over a shared WAL | Confirmed by the owner on PR #1. Row-level MVCC with concurrent writers stays possible later behind the same storage API. |
 
 ## Risks
