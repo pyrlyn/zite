@@ -660,3 +660,31 @@ fn fuzzRecovery(_: void, smith: *testing.Smith) anyerror!void {
 test "fuzz: WAL recovery never crashes on damaged logs" {
     try testing.fuzz({}, fuzzRecovery, .{});
 }
+
+test "frames beyond the write buffer read back before and after a flush" {
+    var mem = MemFile.init(testing.allocator);
+    defer mem.deinit();
+    var wal = try Wal.create(testing.allocator, mem.file(), test_page_size, 0, true);
+    defer wal.deinit();
+    var page: [test_page_size]u8 = undefined;
+    const extra_frames = 3;
+    const total: u32 = write_buffer_frames * 2 + extra_frames;
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        testPage(&page, i + 1, @truncate(i));
+        try wal.append(i + 1, &page, 0);
+    }
+    i = 0;
+    while (i < total) : (i += 1) try expectFrameValue(&wal, i, @truncate(i));
+    wal.rollback();
+    try testing.expect(!wal.hasPending());
+
+    const committed_value = 0xaa;
+    testPage(&page, 1, committed_value);
+    try wal.append(1, &page, 1);
+    try wal.sync();
+    var reopened = try Wal.open(testing.allocator, mem.file(), test_page_size, true);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(FrameNumber, 1), reopened.committed_frames);
+    try expectFrameValue(&reopened, 0, committed_value);
+}

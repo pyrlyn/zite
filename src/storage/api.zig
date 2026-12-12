@@ -45,10 +45,10 @@ pub const max_key_len: usize = 511;
 pub const default_map_size: usize = 64 << 30;
 /// Default ZID page size.
 pub const default_page_size: u32 = 4096;
-/// Default ZID page cache size in pages (64 MiB at the default page size).
-pub const default_cache_pages: u32 = 16384;
+/// Default ZID page cache size in bytes, whatever the page size.
+pub const default_cache_bytes: usize = 64 << 20;
 /// Default ZID automatic checkpoint threshold, in log frames.
-pub const default_autocheckpoint_frames: u32 = 16384;
+pub const default_autocheckpoint_frames: u32 = 65536;
 
 pub const Durability = enum {
     /// No syncs. A crash can lose recent commits (LMDB: may corrupt).
@@ -79,8 +79,9 @@ pub const Config = struct {
     mmap_reads: bool = true,
     /// ZID only: page size for a new database.
     page_size: u32 = default_page_size,
-    /// ZID only: page cache size in pages.
-    cache_pages: u32 = default_cache_pages,
+    /// ZID only: page cache size in pages; 0 means default_cache_bytes
+    /// worth of pages.
+    cache_pages: u32 = 0,
     /// ZID only: log frames that trigger an automatic checkpoint.
     autocheckpoint_frames: u32 = default_autocheckpoint_frames,
 };

@@ -27,6 +27,8 @@ const percent_p99 = 99;
 const percent_all = 100;
 const linux_rss_unit = 1024;
 const arg_count = 7;
+/// Optional eighth argument: ZID page size in bytes.
+const arg_count_with_page_size = 8;
 const max_value = 1 << 16;
 const single_key_base: u64 = 1 << 62;
 
@@ -64,13 +66,13 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
     var args = std.process.Args.Iterator.init(init.minimal.args);
-    var argv: [arg_count][:0]const u8 = undefined;
+    var argv: [arg_count_with_page_size][:0]const u8 = undefined;
     var argc: usize = 0;
     while (args.next()) |a| : (argc += 1) {
-        if (argc == arg_count) return error.TooManyArguments;
+        if (argc == arg_count_with_page_size) return error.TooManyArguments;
         argv[argc] = a;
     }
-    if (argc != arg_count) {
+    if (argc != arg_count and argc != arg_count_with_page_size) {
         std.debug.print("usage: zite-storage-bench <lmdb|zid> <path> <load|mixed|scan|single> <records> <value bytes> <param>\n", .{});
         return error.InvalidArguments;
     }
@@ -82,7 +84,8 @@ pub fn main(init: std.process.Init) !void {
     const param = try std.fmt.parseInt(u64, argv[6], 10);
     if (value_len > max_value) return error.ValueTooLarge;
 
-    const store = try storage.Store.open(.{ .allocator = gpa, .io = io, .path = path, .engine = engine, .durability = .full });
+    const page_size: u32 = if (argc == arg_count_with_page_size) try std.fmt.parseInt(u32, argv[arg_count], 10) else storage.default_page_size;
+    const store = try storage.Store.open(.{ .allocator = gpa, .io = io, .path = path, .engine = engine, .durability = .full, .page_size = page_size });
     var value_buf: [max_value]u8 = undefined;
     const value = value_buf[0..value_len];
     var key: [key_len]u8 = undefined;

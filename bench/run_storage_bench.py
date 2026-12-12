@@ -17,13 +17,15 @@ import os
 import platform
 import subprocess
 import shutil
+import statistics
 import sys
 import tempfile
 
 BENCH = os.path.join("zig-out", "bin", "zite-storage-bench")
 ENGINES = ["lmdb", "zid"]
-# (name, records, value bytes)
-DATASETS = [("10M x 100 B", 10_000_000, 100), ("2M x 1 KiB", 2_000_000, 1024)]
+# (name, records, value bytes, ZID page size). 1 KiB values use 8 KiB ZID
+# pages: more entries per page, measured faster than 4 KiB and 16 KiB.
+DATASETS = [("10M x 100 B", 10_000_000, 100, 4096), ("2M x 1 KiB", 2_000_000, 1024, 8192)]
 LOAD_BATCH = 100_000
 MIXED_OPS = 200_000
 SINGLE_COMMITS = 200
@@ -46,8 +48,11 @@ def total_size(path):
     return sum(os.path.getsize(f) for f in db_files(path))
 
 
-def run_phase(engine, path, phase, records, value, param):
-    out = subprocess.run([BENCH, engine, path, phase, str(records), str(value), str(param)],
+def run_phase(engine, path, phase, records, value, param, page_size):
+    cmd = [BENCH, engine, path, phase, str(records), str(value), str(param)]
+    if engine == "zid":
+        cmd.append(str(page_size))
+    out = subprocess.run(cmd,
                          capture_output=True, text=True, check=True)
     return json.loads(out.stderr.strip().splitlines()[-1])
 
@@ -68,13 +73,13 @@ def main():
 def run_all(runs, data_dir):
     results = []
     for run in range(runs):
-        for name, records, value in DATASETS:
+        for name, records, value, page_size in DATASETS:
             for engine in ENGINES:
                 path = os.path.join(data_dir, "db-" + engine)
                 remove_db(path)
                 try:
                     for phase, param in PHASES:
-                        r = run_phase(engine, path, phase, records, value, param)
+                        r = run_phase(engine, path, phase, records, value, param, page_size)
                         r.update(dataset=name, run=run, file_bytes=total_size(path))
                         results.append(r)
                         print(json.dumps(r), flush=True)
@@ -83,18 +88,30 @@ def run_all(runs, data_dir):
     return results
 
 
+def spread(values):
+    values = sorted(values)
+    return statistics.median(values), values[0], values[-1]
+
+
 def write_reports(runs, results):
     machine = f"{platform.system()} {platform.release()} {platform.machine()}"
     with open(OUT_PREFIX + ".json", "w") as f:
         json.dump({"machine": machine, "runs": runs, "results": results}, f, indent=1)
+    groups = {}
+    for r in results:
+        groups.setdefault((r["dataset"], r["phase"], r["engine"]), []).append(r)
     with open(OUT_PREFIX + ".md", "w") as f:
-        f.write(f"Machine: {machine}. Runs: {runs}. Every commit uses full durability.\n\n")
+        f.write(f"Machine: {machine}. Runs: {runs}. Every commit uses full durability. "
+                "Each cell: median (min-max).\n\n")
         f.write("| Dataset | Phase | Engine | ops/s | p50 us | p99 us | peak RSS MiB | files MiB |\n")
         f.write("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |\n")
-        for r in results:
-            lat = (f"{r['p50_us']:.0f} | {r['p99_us']:.0f}" if r["phase"] == "single" else "- | -")
-            f.write(f"| {r['dataset']} | {r['phase']} | {r['engine']} | {r['ops_per_sec']:.0f} | {lat} | "
-                    f"{r['max_rss_bytes'] / MIB:.0f} | {r['file_bytes'] / MIB:.0f} |\n")
+        for (dataset, phase, engine), rs in groups.items():
+            def cell(key, scale=1.0):
+                med, lo, hi = spread([x[key] / scale for x in rs])
+                return f"{med:.0f} ({lo:.0f}-{hi:.0f})"
+            lat = f"{cell('p50_us')} | {cell('p99_us')}" if phase == "single" else "- | -"
+            f.write(f"| {dataset} | {phase} | {engine} | {cell('ops_per_sec')} | {lat} | "
+                    f"{cell('max_rss_bytes', MIB)} | {cell('file_bytes', MIB)} |\n")
 
 
 if __name__ == "__main__":

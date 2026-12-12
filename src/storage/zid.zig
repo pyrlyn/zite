@@ -280,7 +280,7 @@ pub const Store = struct {
         };
         const options: pager_mod.Options = .{
             .page_size = config.page_size,
-            .cache_pages = config.cache_pages,
+            .cache_pages = if (config.cache_pages != 0) config.cache_pages else @intCast(api.default_cache_bytes / config.page_size),
             .synchronous = switch (config.durability) {
                 .off => .off,
                 .normal => .normal,

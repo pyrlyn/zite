@@ -21,6 +21,7 @@ const Fixture = struct {
     path_buf: [max_test_path]u8 = undefined,
     path_len: usize = 0,
     engine: api.EngineKind,
+    mmap_reads: bool = true,
 
     fn init(engine: api.EngineKind) Fixture {
         var f: Fixture = .{ .tmp = testing.tmpDir(.{}), .engine = engine };
@@ -40,6 +41,7 @@ const Fixture = struct {
             .durability = .normal,
             .map_size = test_map_size,
             .cache_pages = small_cache_pages,
+            .mmap_reads = self.mmap_reads,
         });
     }
 };
@@ -122,8 +124,16 @@ fn lessThan(_: void, a: [key_len]u8, b: [key_len]u8) bool {
 }
 
 test "model check: random inserts, deletes, scans, seeks and ranges" {
-    for (engines) |engine| {
+    for (engines) |engine| try modelCheck(engine, true);
+    // ZID with read transactions going through the page cache instead of
+    // the memory map.
+    try modelCheck(.zid, false);
+}
+
+fn modelCheck(engine: api.EngineKind, mmap_reads: bool) !void {
+    {
         var f = Fixture.init(engine);
+        f.mmap_reads = mmap_reads;
         defer f.deinit();
         const store = try f.open();
         defer store.close();

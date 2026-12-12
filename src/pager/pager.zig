@@ -21,6 +21,7 @@
 //! writer, many readers; see docs/architecture.md).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const format = @import("format.zig");
 const cache_mod = @import("cache.zig");
 const wal_mod = @import("wal.zig");
@@ -1180,4 +1181,73 @@ test "model test: random operations with evictions, rollbacks and reopens" {
         var prng = std.Random.DefaultPrng.init(seed);
         try runModelTest(prng.random(), operations_per_seed);
     }
+}
+
+const test_map_size: usize = 1 << 20;
+
+fn evictCache(pager: *Pager) !void {
+    var i: u32 = 0;
+    while (i < cache_mod.min_capacity) : (i += 1) _ = try allocateWithPattern(pager, 2);
+    try pager.commit();
+    try pager.checkpoint();
+}
+
+test "read-only pages come from the memory map, and the log still wins" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try vfs.OsFile.open(testing.io, tmp.dir, "db", .{ .mode = .create_new });
+    defer db.close();
+    var log = try vfs.OsFile.open(testing.io, tmp.dir, "db-wal", .{ .mode = .open_or_create, .lock = false });
+    defer log.close();
+    var options = small_options;
+    options.mmap_size = test_map_size;
+    var pager = try Pager.create(testing.allocator, db.file(), log.file(), options);
+    defer pager.deinit();
+
+    const first_seed = 7;
+    const second_seed = 8;
+    const number = try allocateWithPattern(&pager, first_seed);
+    try pager.commit();
+    {
+        // Only in the log so far: served through the cache.
+        var page = try pager.getReadOnly(number);
+        defer page.release();
+        try testing.expect(page.mapped == null);
+        try expectPattern(page.payload(), first_seed);
+    }
+    try pager.checkpoint();
+    try evictCache(&pager);
+    {
+        var page = try pager.getReadOnly(number);
+        defer page.release();
+        try testing.expect(page.mapped != null);
+        try expectPattern(page.payload(), first_seed);
+    }
+    {
+        var page = try pager.get(number);
+        fillPattern(page.payload(), second_seed);
+        page.markDirty();
+        page.release();
+    }
+    try pager.commit();
+    try evictCache(&pager);
+    {
+        // Checkpointed: the map shows the new bytes, verified again.
+        var page = try pager.getReadOnly(number);
+        defer page.release();
+        try expectPattern(page.payload(), second_seed);
+    }
+    // Corruption written after the last read is caught on the next first
+    // read after a checkpoint rewrote the page.
+    {
+        var page = try pager.get(number);
+        fillPattern(page.payload(), first_seed);
+        page.markDirty();
+        page.release();
+    }
+    try pager.commit();
+    try evictCache(&pager);
+    try db.file().writeAt(&.{0xee}, @as(u64, number) * small_page_size + format.PageHeader.size);
+    try testing.expectError(error.ChecksumMismatch, pager.getReadOnly(number));
 }
