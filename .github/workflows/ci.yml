@@ -48,3 +48,6 @@ jobs:
         run: mise run build
       - name: Unit tests
         run: mise run test
+      - name: Fuzz (bounded)
+        run: mise run fuzz
+        if: runner.os == 'Linux'

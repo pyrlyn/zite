@@ -13,9 +13,9 @@ It aims to be an alternative to SQLite with:
 - a native Zig driver, a stable C ABI and wrappers for C++, Rust and more;
 - a large test suite and published benchmarks against stock SQLite.
 
-> **Status: M0 (scaffold).** Nothing here stores data yet. The library
-> builds, the test and CI plumbing works, and the design is written down.
-> See [docs/plan.md](docs/plan.md) for the milestones.
+> **Status: M1 in progress.** The file layer, page format, page cache and
+> pager exist; the WAL, storage API and B+tree are next. There is no SQL
+> yet. See [docs/plan.md](docs/plan.md) for the milestones.
 
 ## Quick start
 
@@ -37,6 +37,7 @@ is on your `PATH`.
 | --- | --- |
 | [docs/architecture.md](docs/architecture.md) | Components, layering and key design choices |
 | [docs/plan.md](docs/plan.md) | Milestones, open design questions, risks |
+| [docs/storage-format.md](docs/storage-format.md) | File layer, page format, page cache and pager |
 | [docs/toolchain.md](docs/toolchain.md) | Every pinned tool and dependency, and why |
 | [docs/ci.md](docs/ci.md) | How CI is generated from CUE and how to change it |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Branch, PR, testing and documentation rules |
