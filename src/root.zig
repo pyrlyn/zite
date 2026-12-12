@@ -10,6 +10,14 @@ const build_options = @import("build_options");
 /// Virtual file layer: real files and an in-memory file for crash tests.
 pub const vfs = @import("os/vfs.zig");
 
+/// Storage API: the engine-neutral transactional key-value interface, its
+/// conformance suite and the in-memory reference store.
+pub const storage = struct {
+    pub const api = @import("storage/api.zig");
+    pub const memory = @import("storage/memory.zig");
+    pub const conformance = @import("storage/conformance.zig");
+};
+
 /// Page format, page cache and pager.
 pub const pager = struct {
     pub const format = @import("pager/format.zig");
@@ -41,5 +49,7 @@ test {
     _ = pager.cache;
     _ = pager.wal;
     _ = @import("pager/recovery_test.zig");
+    _ = storage.api;
+    _ = storage.memory;
     _ = @import("pager/pager.zig");
 }

@@ -158,18 +158,23 @@ a position in the SQL text. The code list is part of the ABI.
 
 ## Storage engine interface
 
-`src/storage/api.zig` defines a vtable that every engine implements:
+The storage layer is split in two:
 
-- lifecycle: open, close, create and drop a table or collection;
-- access: scan (with optional bounds), seek, insert, update, delete;
-- indexes: create, drop, and index scans;
-- transaction hooks: begin, prepare-to-commit, commit, rollback, so engines
-  can keep in-memory state consistent with the shared WAL;
-- statistics for the planner: row counts, distinct estimates, index
-  selectivity.
+1. **Storage API** (`src/storage/api.zig`, M1): a transactional, ordered
+   key-value store with named collections, snapshot readers, one writer,
+   cursors with a written contract, bounded ranges and per-collection
+   statistics. It is engine-neutral on purpose: the storage engine study
+   compares a Zite B+tree over the pager and WAL with LMDB, and either must
+   fit behind it. Details: [storage-api.md](storage-api.md).
+2. **Table engines** (M2–M3, on top of the API): map tables, indexes and
+   engine-specific structures onto collections, encode rows with the type
+   system, maintain indexes, feed the planner, and expose engine-specific
+   operations (vector search, graph traversal). Every collection lives in the
+   same store and the same transaction, so one transaction spans tables in
+   different engines atomically.
 
-The interface is versioned. An engine declares the API version it was built
-against and the module registry rejects mismatches at open time.
+The API is versioned. A store declares the API version it was built
+against and the module registry rejects incompatible versions at open time.
 
 Tables declare their engine: `CREATE TABLE t (...) USING graph`. Without
 `USING`, the default engine (`rel`) is used.
