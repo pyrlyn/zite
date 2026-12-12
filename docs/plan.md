@@ -49,8 +49,8 @@ Split into PRs:
 | PR | Scope | Status |
 | --- | --- | --- |
 | `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ☑ merged (#2) |
-| `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ◐ in review |
-| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints; round 3: interleaved CRC-32C, map-backed cache fills, quieter benchmark phases. Open: ZID scan and random-load gap to LMDB, overflow pages, page merge on delete | ◐ in review |
+| `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ☑ merged (#4) |
+| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints; round 3: interleaved CRC-32C, map-backed cache fills, quieter benchmark phases. Open: ZID scan and random-load gap to LMDB, overflow pages, page merge on delete | ☑ merged (#5); edge-case conformance tests ☑ merged (#6); ZID speed round 3 ◐ in review (#7) |
 | `m1/btree` | `storage-rel` B+tree: insert, delete, seek, range scan, property tests | ☐ |
 | `m1/coverage` | Coverage job in CI | ☐ |
 
@@ -283,9 +283,11 @@ under LMDB (option A below) only value-level compression is possible.
 
 ## Storage engine: LMDB or a Zite engine
 
-Status: open (question 14). Work on the current design (pager + WAL, the
-`m1/*` PRs) continues while the study runs; nothing above the storage API
-may depend on which option wins.
+Status: decided 2026-12-12 (see *Decisions*): the LMDB Engine is the
+primary key-value store and the ZID Engine (variant B1) the fallback,
+behind one interface (#5, [storage.md](storage.md)). The study below is
+kept as the record of how the choice was made; nothing above the storage
+API may depend on which engine is in use.
 
 ### Option A: LMDB as the storage layer
 
@@ -413,14 +415,14 @@ before M3 freezes the storage API.
 
 | LMDB feature | Zite plan status | Milestone |
 | --- | --- | --- |
-| mmap B+tree | Not planned: Zite reads pages through its own page cache (`m1/pager`, in review). An mmap read path is variant B2 or the hybrid in the engine study. | M1 (study) |
-| Copy-on-write MVCC | Different approach: snapshots come from the WAL (a reader sees pages as of its WAL position) and main-file pages are updated in place at checkpoint. Copy-on-write is variant B2. | M1 |
+| mmap B+tree | Done: the LMDB Engine (primary) is LMDB's mmap B+tree. The ZID Engine (fallback) reads clean pages from a read-only map of the main file, on top of its page cache (`Config.mmap_reads`). | M1 (#5) |
+| Copy-on-write MVCC | Through the LMDB Engine. The ZID Engine keeps the WAL design: snapshots come from the WAL and main-file pages are updated in place at checkpoint. Snapshot readers running beside a writer are not wired into the storage interface yet. | M1 (#5); readers M1–M2 |
 | One writer, many readers | Planned (decided 2026-12-12). | M1–M2 |
-| Crash safety without a WAL | Not planned: crash safety comes from the WAL plus per-page checksums. The pager alone (`m1/pager`) is durable but not atomic. | M1 (`m1/wal`) |
+| Crash safety without a WAL | Through the LMDB Engine. The ZID Engine gets atomic commits and crash recovery from the WAL plus per-page checksums. | M1 (#4, #5) |
 | Nested transactions | Not in the plan yet. Proposed as savepoints (child dirty-page overlays) that also back SQL `SAVEPOINT`. | M2 |
 | Named databases | Partly: one file holds many tables and indexes through the catalog. A catalog tree of named B+trees is proposed for option B. | M1 (`m1/btree`) – M2 (catalog) |
 | dupsort | Not planned as such. Proposed through composite keys in storage-rel (needed for non-unique secondary indexes). | M1–M2 |
-| Cursors | Planned in the storage API (scan, seek, range bounds). The full cursor contract (prev, last, behaviour after writes) is to be written down in `m1/storage-api`. | M1 |
+| Cursors | Part of the storage interface (`src/storage/api.zig`): first, last, seek (≥), next, prev and half-open ranges. `src/storage/conformance_test.zig` checks them on both engines, including byte order, seek edges, and position after inserts and deletes in the same transaction. After a call returns null the position is unspecified. | M1 |
 | Environment and map size limits | No map size in the page-cache design. Zite's own limits (page count, key and value size, cache size) are listed under *Limits and resource settings*. | M1–M3 |
 | Hot backup (`mdb_env_copy`) | Not in the plan yet. Proposed as an online copy from a reader snapshot (see *Backup*). | M2 (primitive), M4 (API) |
 
@@ -602,7 +604,8 @@ Resolved questions move to *Decisions* below.
 14. **Storage engine: LMDB or a Zite engine** [end of M1, before M2].
    Proposed: keep building the current design (variant B1) while the study
    runs and decide only from the large-scale benchmark results; record the
-   choice and the results in *Decisions*.
+   choice and the results in *Decisions*. Resolved 2026-12-12: see
+   *Decisions*.
 15. **Engine selection rule** [M1, before the study's runs]. Proposed: an
    option wins if it leads on most decisive metrics at both 10 M and 50 M
    keys and is no more than 10 % behind on any; otherwise the owner decides

@@ -158,18 +158,20 @@ a position in the SQL text. The code list is part of the ABI.
 
 ## Storage engine interface
 
-`src/storage/api.zig` defines a vtable that every engine implements:
+The storage layer (`src/storage/api.zig`, M1) is one transactional, ordered
+key-value interface: `Store`, `Txn`, `Cursor` and `Range`. Two engines sit
+behind it, picked at open time with `Config.engine`:
 
-- lifecycle: open, close, create and drop a table or collection;
-- access: scan (with optional bounds), seek, insert, update, delete;
-- indexes: create, drop, and index scans;
-- transaction hooks: begin, prepare-to-commit, commit, rollback, so engines
-  can keep in-memory state consistent with the shared WAL;
-- statistics for the planner: row counts, distinct estimates, index
-  selectivity.
+- **LMDB Engine** (primary): a thin wrapper over LMDB.
+- **ZID Engine** (fallback): Zite's own B+tree over the pager and WAL.
 
-The interface is versioned. An engine declares the API version it was built
-against and the module registry rejects mismatches at open time.
+Code above the storage layer never names an engine, so switching engines
+changes no other code. The contract, configuration and benchmarks are in
+[storage.md](storage.md).
+
+The table engines below (M2–M3) are built on this layer: they map tables,
+indexes and engine-specific structures onto keys in the same store, so one
+transaction can span tables of every kind.
 
 Tables declare their engine: `CREATE TABLE t (...) USING graph`. Without
 `USING`, the default engine (`rel`) is used.
@@ -219,7 +221,7 @@ never decompresses. The page flags byte, reserved today, marks compressed
 pages. Unit of compression, checksum order and schedule are open questions
 in the plan (*Compression module*).
 
-## Storage layer choice — Proposed
+## Storage layer choice — Decided
 
 The plan's storage engine study compares two options before M2 builds on
 the storage layer: LMDB as the storage layer (it would replace the pager,
@@ -227,8 +229,10 @@ WAL and page format above, with every engine as a named database in one
 LMDB environment), or a Zite engine that matches LMDB's features (cursors,
 nested transactions, snapshot readers, named databases, dupsort, range
 scans, hot copy). The faster option with the lower resource use wins, on
-benchmarks of at least 2 GB and 10 M to 50 M keys. Until the decision, the
-design described in this document (pager + WAL) is the working default.
+benchmarks of at least 2 GB and 10 M to 50 M keys. Decided 2026-12-12 (see
+the plan's *Decisions*): the LMDB Engine is the primary engine and the ZID
+Engine, built on the pager + WAL described in this document, is the
+fallback, behind one interface ([storage.md](storage.md)).
 
 ## SQLite compatibility
 

@@ -240,3 +240,237 @@ test "cursor keeps its place across writes in the same transaction" {
         try txn.commit();
     }
 }
+
+// --- Edge cases (ported from the m1/storage-api conformance suite) --------
+
+/// Opens a fresh store for `engine`, runs `body` on it, and cleans up.
+fn withStore(engine: api.EngineKind, body: *const fn (store: api.Store) anyerror!void) !void {
+    var f = Fixture.init(engine);
+    defer f.deinit();
+    const store = try f.open();
+    defer store.close();
+    body(store) catch |err| {
+        std.debug.print("conformance edge case failed on engine {t}: {t}\n", .{ engine, err });
+        return err;
+    };
+}
+
+fn putAll(store: api.Store, keys: []const []const u8) !void {
+    var txn = try store.begin(.write);
+    errdefer txn.abort();
+    for (keys) |key| try txn.put(key, key);
+    try txn.commit();
+}
+
+fn expectKey(expected: ?[]const u8, entry: ?api.Entry) !void {
+    if (expected) |key| {
+        try testing.expect(entry != null);
+        try testing.expectEqualSlices(u8, key, entry.?.key);
+    } else {
+        try testing.expectEqual(null, entry);
+    }
+}
+
+test "keys are ordered by unsigned bytes" {
+    for (engines) |engine| try withStore(engine, struct {
+        fn run(store: api.Store) !void {
+            // Shorter prefix first, 0x00 sorts low, 0x80 and above sort
+            // above every ASCII byte.
+            const sorted = [_][]const u8{ "\x00", "\x00\x00", "a", "a\x00", "ab", "b", "\x7f", "\x80", "\xff", "\xff\xff" };
+            var shuffled = sorted;
+            var prng = std.Random.DefaultPrng.init(model_seed);
+            prng.random().shuffle([]const u8, &shuffled);
+            try putAll(store, &shuffled);
+
+            var txn = try store.begin(.read);
+            defer txn.abort();
+            const c = try txn.cursor();
+            defer c.close();
+            var e = try c.first();
+            for (sorted) |key| {
+                try expectKey(key, e);
+                e = try c.next();
+            }
+            try testing.expectEqual(null, e);
+            e = try c.last();
+            var i = sorted.len;
+            while (i > 0) {
+                i -= 1;
+                try expectKey(sorted[i], e);
+                e = try c.prev();
+            }
+            try testing.expectEqual(null, e);
+        }
+    }.run);
+}
+
+test "empty values are stored and differ from absent keys" {
+    for (engines) |engine| try withStore(engine, struct {
+        fn run(store: api.Store) !void {
+            var txn = try store.begin(.write);
+            try txn.put("empty", "");
+            try testing.expectEqualStrings("", (try txn.get("empty")).?);
+            try txn.commit();
+            txn = try store.begin(.read);
+            defer txn.abort();
+            try testing.expectEqualStrings("", (try txn.get("empty")).?);
+            try testing.expectEqual(null, try txn.get("absent"));
+        }
+    }.run);
+}
+
+test "key length limits apply to every operation" {
+    for (engines) |engine| try withStore(engine, struct {
+        fn run(store: api.Store) !void {
+            const longest: [api.max_key_len]u8 = @splat('k');
+            const too_long: [api.max_key_len + 1]u8 = @splat('k');
+            var txn = try store.begin(.write);
+            defer txn.abort();
+            try txn.put(&longest, "v");
+            try testing.expectEqualStrings("v", (try txn.get(&longest)).?);
+            try testing.expectError(error.InvalidKey, txn.put(&too_long, "v"));
+            try testing.expectError(error.InvalidKey, txn.get(&too_long));
+            try testing.expectError(error.InvalidKey, txn.delete(&too_long));
+            try testing.expectError(error.InvalidKey, txn.get(""));
+            try testing.expectError(error.InvalidKey, txn.delete(""));
+            const c = try txn.cursor();
+            defer c.close();
+            try testing.expectError(error.InvalidKey, c.seek(&too_long));
+            try testing.expectError(error.InvalidKey, c.seek(""));
+            try expectKey(&longest, try c.seek(&longest));
+        }
+    }.run);
+}
+
+test "cursor on an empty store finds nothing" {
+    for (engines) |engine| try withStore(engine, struct {
+        fn run(store: api.Store) !void {
+            var txn = try store.begin(.read);
+            defer txn.abort();
+            const c = try txn.cursor();
+            defer c.close();
+            try testing.expectEqual(null, try c.next());
+            try testing.expectEqual(null, try c.prev());
+            try testing.expectEqual(null, try c.first());
+            try testing.expectEqual(null, try c.last());
+            try testing.expectEqual(null, try c.seek("a"));
+        }
+    }.run);
+}
+
+test "cursor moves and seeks" {
+    for (engines) |engine| try withStore(engine, struct {
+        fn run(store: api.Store) !void {
+            try putAll(store, &.{ "b", "d", "f" });
+            var txn = try store.begin(.read);
+            defer txn.abort();
+            {
+                // A fresh cursor: next acts like first.
+                const c = try txn.cursor();
+                defer c.close();
+                try expectKey("b", try c.next());
+                try expectKey("d", try c.next());
+            }
+            {
+                // A fresh cursor: prev acts like last.
+                const c = try txn.cursor();
+                defer c.close();
+                try expectKey("f", try c.prev());
+                try expectKey("d", try c.prev());
+            }
+            const c = try txn.cursor();
+            defer c.close();
+            try expectKey("b", try c.first());
+            try testing.expectEqualStrings("b", (try c.first()).?.value);
+            try expectKey("d", try c.next());
+            try expectKey("f", try c.next());
+            try expectKey(null, try c.next());
+            try expectKey("f", try c.last());
+            try expectKey("d", try c.prev());
+            try expectKey("b", try c.prev());
+            try expectKey(null, try c.prev());
+            // Seeks hit a key, land between keys, or run past the end.
+            try expectKey("d", try c.seek("d"));
+            try expectKey("d", try c.seek("c"));
+            try expectKey("b", try c.seek("a"));
+            try expectKey("b", try c.seek("\x00"));
+            try expectKey(null, try c.seek("g"));
+            // After a successful seek the cursor moves both ways.
+            try expectKey("d", try c.seek("c"));
+            try expectKey("b", try c.prev());
+            try expectKey("d", try c.seek("d"));
+            try expectKey("f", try c.next());
+        }
+    }.run);
+}
+
+test "cursor continues correctly after deletes in the same transaction" {
+    for (engines) |engine| try withStore(engine, struct {
+        fn run(store: api.Store) !void {
+            try putAll(store, &.{ "b", "d", "f", "h" });
+            var txn = try store.begin(.write);
+            errdefer txn.abort();
+            {
+                const c = try txn.cursor();
+                defer c.close();
+                // Delete the entry after the cursor: it is skipped.
+                try expectKey("b", try c.seek("b"));
+                try testing.expect(try txn.delete("d"));
+                try expectKey("f", try c.next());
+                try expectKey("h", try c.next());
+                try expectKey(null, try c.next());
+            }
+            {
+                // Drain the store while iterating, reseeking after each
+                // delete (the contract leaves the position after deleting
+                // the current entry to the engine).
+                const c = try txn.cursor();
+                defer c.close();
+                var e = try c.first();
+                var deleted: usize = 0;
+                while (e) |entry| : (deleted += 1) {
+                    var buf: [api.max_key_len]u8 = undefined;
+                    const key = buf[0..entry.key.len];
+                    @memcpy(key, entry.key);
+                    try testing.expect(try txn.delete(key));
+                    e = try c.first();
+                }
+                try testing.expectEqual(3, deleted);
+                try testing.expectEqual(null, try c.last());
+            }
+            try txn.commit();
+        }
+    }.run);
+}
+
+test "ranges are half-open and handle every bound shape" {
+    for (engines) |engine| try withStore(engine, struct {
+        fn run(store: api.Store) !void {
+            try putAll(store, &.{ "b", "d", "f", "h" });
+            var txn = try store.begin(.read);
+            defer txn.abort();
+            const Case = struct { start: ?[]const u8, end: ?[]const u8, keys: []const []const u8 };
+            const cases = [_]Case{
+                .{ .start = null, .end = null, .keys = &.{ "b", "d", "f", "h" } },
+                .{ .start = "d", .end = "f", .keys = &.{"d"} },
+                .{ .start = "d", .end = "g", .keys = &.{ "d", "f" } },
+                .{ .start = "c", .end = "h", .keys = &.{ "d", "f" } },
+                .{ .start = "a", .end = null, .keys = &.{ "b", "d", "f", "h" } },
+                .{ .start = null, .end = "b", .keys = &.{} },
+                .{ .start = null, .end = "c", .keys = &.{"b"} },
+                .{ .start = "i", .end = null, .keys = &.{} },
+                .{ .start = "h", .end = null, .keys = &.{"h"} },
+                .{ .start = "f", .end = "d", .keys = &.{} },
+                .{ .start = "d", .end = "d", .keys = &.{} },
+                .{ .start = null, .end = "z", .keys = &.{ "b", "d", "f", "h" } },
+            };
+            for (cases) |case| {
+                const c = try txn.cursor();
+                defer c.close();
+                var range: api.Range = .{ .cursor = c, .start = case.start, .end = case.end };
+                for (case.keys) |key| try expectKey(key, try range.next());
+                try testing.expectEqual(null, try range.next());
+            }
+        }
+    }.run);
+}

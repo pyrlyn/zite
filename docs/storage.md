@@ -118,7 +118,11 @@ The conformance suite runs every test against each compiled-in engine:
 basic put/get/overwrite/delete, abort vs commit across reopen, a 20 000-key
 model check (point reads, forward and backward scans, seeks, ranges, a
 deleted third of the keys) with a 64-page ZID cache to force eviction, and
-cursor stability across writes.
+cursor stability across writes. Edge cases: unsigned byte order (`0x00`,
+`0xff`, prefixes), empty values, the key length limit on every operation,
+cursors on an empty store, fresh-cursor `next`/`prev`, seeks that hit,
+fall between keys or run past the end, deletes ahead of a cursor, draining
+a store while iterating, and twelve range bound shapes.
 
 ## Limitations
 
