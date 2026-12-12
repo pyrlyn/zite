@@ -718,8 +718,12 @@ pub const Cursor = struct {
     fn current(self: *Cursor) api.Entry {
         const p = self.leafPayload();
         const key = leafKey(p, self.index);
-        @memcpy(self.key_buf[0..key.len], key);
-        self.key_len = key.len;
+        // Only write transactions change the tree under a cursor, so only
+        // they need the key saved for a re-seek.
+        if (self.txn.write) {
+            @memcpy(self.key_buf[0..key.len], key);
+            self.key_len = key.len;
+        }
         self.state = .positioned;
         self.version = self.txn.version;
         return .{ .key = key, .value = leafValue(p, self.index) };
