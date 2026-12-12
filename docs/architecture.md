@@ -57,7 +57,7 @@ Non-goals (for v0.x):
 | --- | --- | --- |
 | `src/root.zig` | Library root and public re-exports | M0 |
 | `src/os/` | Virtual file layer: real files with locking, in-memory files with crash and fault simulation (done) | M1 |
-| `src/pager/` | Page format, pager, buffer cache (done); WAL, checkpoint, recovery | M1 |
+| `src/pager/` | Page format, pager, buffer cache, WAL, checkpoint, recovery (done) | M1 |
 | `src/storage/api.zig` | Storage engine interface (vtable) | M1 |
 | `src/storage/rel/` | B+tree row store (`storage-rel`) | M1 |
 | `src/core/types/` | Type system core and built-in types | M2, M9 |

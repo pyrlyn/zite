@@ -14,6 +14,7 @@ pub const vfs = @import("os/vfs.zig");
 pub const pager = struct {
     pub const format = @import("pager/format.zig");
     pub const cache = @import("pager/cache.zig");
+    pub const wal = @import("pager/wal.zig");
     pub const Pager = @import("pager/pager.zig").Pager;
     pub const Page = @import("pager/pager.zig").Page;
     pub const Options = @import("pager/pager.zig").Options;
@@ -38,5 +39,7 @@ test {
     _ = vfs;
     _ = pager.format;
     _ = pager.cache;
+    _ = pager.wal;
+    _ = @import("pager/recovery_test.zig");
     _ = @import("pager/pager.zig");
 }
