@@ -86,7 +86,10 @@ touches pinned frames; if every frame is pinned, the caller gets
 - `get(n)` returns a pinned `Page`; pages read from disk are verified
   (checksum, page number). `allocate(type)` reuses the freelist before
   growing the file and returns a zeroed, dirty page. `free(n)` pushes a page
-  onto the freelist (it must not be pinned).
+  onto the freelist (it must not be pinned, and freeing a page that is
+  already free fails with `error.PageAlreadyFree`). `allocate` checks the
+  freelist link before using it and fails with `error.CorruptFreelist` if it
+  points outside the file or the chain length disagrees with the header.
 - `flush()` writes every dirty page, then the header page, then syncs.
 - Page handles expose `payload()` (the bytes after the page header, which
   storage engines own), `markDirty()` and `release()`.
@@ -117,7 +120,7 @@ What the tests cover:
 | Fuzz | header decode and page verify never crash on arbitrary bytes; header encode/decode round-trips for arbitrary valid headers |
 | File layer | `MemFile` durability model, torn writes are all-or-nothing per sector, fault injection; `OsFile` round-trip and lock conflict |
 | Cache | empty frames first, pinned frames never evicted, `CacheFull`, clock second chance |
-| Pager | create/open/reopen on `MemFile` and on a real file, freelist reuse, range checks, header damage and truncation, corrupted and misdirected data pages, I/O errors leave the pager usable, model test with 8 seeds × 400 random operations and a minimal cache to force evictions |
+| Pager | create/open/reopen on `MemFile` and on a real file, freelist reuse, double free, corrupt freelist, range checks, header damage and truncation, corrupted and misdirected data pages, I/O errors leave the pager usable, model test with 8 seeds × 400 random operations and a minimal cache to force evictions |
 | Crash | crash after flush keeps every page; a failed flush followed by a torn crash yields only old pages, new pages or `ChecksumMismatch`, never mixed data |
 
 ## Limitations

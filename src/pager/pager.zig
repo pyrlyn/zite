@@ -47,6 +47,12 @@ pub const Error = vfs.Error || format.PageError || DatabaseHeader.DecodeError ||
     DatabaseFull,
     /// The page is still pinned and cannot be freed.
     PagePinned,
+    /// The page is already on the freelist. Freeing it again would link the
+    /// freelist to itself and hand the same page out twice.
+    PageAlreadyFree,
+    /// The freelist disagrees with the header: a link points outside the
+    /// file, or the chain length does not match the stored count.
+    CorruptFreelist,
     /// `create` was given a file that is not empty.
     FileNotEmpty,
     /// An option is out of range.
@@ -167,7 +173,14 @@ pub const Pager = struct {
             var page = try self.get(number);
             errdefer page.release();
             if (page.pageType() != .freelist) return error.UnexpectedPageType;
-            self.header.freelist_head = format.FreelistPage.next(page.bytes());
+            const next = format.FreelistPage.next(page.bytes());
+            // The chain must stay consistent with the header: a link inside
+            // the file, and the end of the chain exactly when the count
+            // reaches zero. Checked before anything changes, because a
+            // header that breaks this rule is refused by the next `open`.
+            if (next >= self.header.page_count) return error.CorruptFreelist;
+            if ((next == format.null_page) != (self.header.freelist_count == 1)) return error.CorruptFreelist;
+            self.header.freelist_head = next;
             self.header.freelist_count -= 1;
             self.header_dirty = true;
             format.initPage(page.bytes(), page_type, number);
@@ -192,6 +205,7 @@ pub const Pager = struct {
         }
         var page = try self.get(number);
         defer page.release();
+        if (page.pageType() == .freelist) return error.PageAlreadyFree;
         format.initPage(page.bytes(), .freelist, number);
         format.FreelistPage.setNext(page.bytes(), self.header.freelist_head);
         page.markDirty();
@@ -388,6 +402,73 @@ test "freed pages are reused before the file grows" {
     try testing.expectEqual(@as(u32, 0), pager.freePageCount());
     // A reused page starts zeroed.
     try testing.expect(std.mem.allEqual(u8, c.payload(), 0));
+}
+
+test "freeing a page twice is refused and keeps the freelist intact" {
+    var mem = MemFile.init(testing.allocator);
+    defer mem.deinit();
+    var pager = try Pager.create(testing.allocator, mem.file(), .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity });
+    defer pager.deinit();
+
+    var a = try pager.allocate(test_page_type);
+    const a_number = a.number;
+    a.release();
+    try pager.free(a_number);
+    try testing.expectError(error.PageAlreadyFree, pager.free(a_number));
+    try testing.expectEqual(@as(u32, 1), pager.freePageCount());
+
+    // The page comes back exactly once.
+    var first = try pager.allocate(test_page_type);
+    defer first.release();
+    try testing.expectEqual(a_number, first.number);
+    var second = try pager.allocate(test_page_type);
+    defer second.release();
+    try testing.expect(second.number != a_number);
+    try testing.expectEqual(@as(u32, 0), pager.freePageCount());
+}
+
+test "allocate refuses a corrupt freelist without changing the header" {
+    const Damage = enum { link_past_end, chain_too_short };
+    for ([_]Damage{ .link_past_end, .chain_too_short }) |damage| {
+        var mem = MemFile.init(testing.allocator);
+        defer mem.deinit();
+        const options: Options = .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity };
+        var head: PageNumber = undefined;
+        {
+            var pager = try Pager.create(testing.allocator, mem.file(), options);
+            defer pager.deinit();
+            var pages: [2]PageNumber = undefined;
+            for (&pages) |*number| {
+                var page = try pager.allocate(test_page_type);
+                number.* = page.number;
+                page.release();
+            }
+            // Freelist: pages[1] -> pages[0] -> end (two entries).
+            try pager.free(pages[0]);
+            try pager.free(pages[1]);
+            head = pages[1];
+            try pager.flush();
+        }
+        // Damage the head page's link and re-seal it, so only the freelist
+        // logic can notice.
+        const buffer = try testing.allocator.alloc(u8, small_page_size);
+        defer testing.allocator.free(buffer);
+        try mem.file().readExactAt(buffer, @as(u64, head) * small_page_size);
+        format.FreelistPage.setNext(buffer, switch (damage) {
+            .link_past_end => 1000,
+            .chain_too_short => format.null_page,
+        });
+        format.seal(buffer);
+        try mem.file().writeAt(buffer, @as(u64, head) * small_page_size);
+
+        var pager = try Pager.open(testing.allocator, mem.file(), options);
+        defer pager.deinit();
+        const count_before = pager.freePageCount();
+        try testing.expectError(error.CorruptFreelist, pager.allocate(test_page_type));
+        try testing.expectEqual(count_before, pager.freePageCount());
+        try testing.expectEqual(head, pager.header.freelist_head);
+        try testing.expectEqual(@as(u32, 0), pager.cache.pinnedCount());
+    }
 }
 
 test "get rejects page 0 and pages past the end" {
