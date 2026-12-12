@@ -423,7 +423,7 @@ before M3 freezes the storage API.
 | Named databases | Partly: one file holds many tables and indexes through the catalog. A catalog tree of named B+trees is proposed for option B. | M1 (`m1/btree`) – M2 (catalog) |
 | dupsort | Not planned as such. Proposed through composite keys in storage-rel (needed for non-unique secondary indexes). | M1–M2 |
 | Cursors | Part of the storage interface (`src/storage/api.zig`): first, last, seek (≥), next, prev and half-open ranges. `src/storage/conformance_test.zig` checks them on both engines, including byte order, seek edges, and position after inserts and deletes in the same transaction. After a call returns null the position is unspecified. | M1 |
-| Environment and map size limits | No map size in the page-cache design. Zite's own limits (page count, key and value size, cache size) are listed under *Limits and resource settings*. | M1–M3 |
+| Environment and map size limits | The LMDB Engine has a fixed map size set at open (`Config.map_size`, default 64 GiB of address space), which caps the database size. The ZID Engine has no map size. Zite's own limits (page count, key and value size, cache size) are listed under *Limits and resource settings*. | M1 (#5)–M3 |
 | Hot backup (`mdb_env_copy`) | Not in the plan yet. Proposed as an online copy from a reader snapshot (see *Backup*). | M2 (primitive), M4 (API) |
 
 ## Other gaps
