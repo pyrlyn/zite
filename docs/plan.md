@@ -22,7 +22,7 @@ The architecture these milestones build is described in
 
 Status legend: ☐ not started · ◐ in progress · ☑ done.
 
-### M0 — Scaffold ◐
+### M0 — Scaffold ☑
 
 Repository, mise toolchain (Zig, Python, CUE), CI generated from CUE
 (`mise run ci:gen`), a library that builds and runs one unit test, README,
@@ -96,6 +96,14 @@ Python and Go wrappers are follow-up PRs; Swift and Kotlin/Native are stretch.
 - Metrics: throughput, p50/p99 latency, file size. Results committed as
   JSON plus a Markdown table; CI marks regressions (non-blocking at first).
 - First comparison report, honest about where Zite loses.
+- Key-value baselines: LMDB and RocksDB, driven below SQL through the
+  storage API, next to the SQL-level SQLite baseline. Their durability
+  settings, build flags and workloads come from the storage engine study
+  (see *Storage engine: LMDB or a Zite engine* and *Benchmarks against LMDB
+  and RocksDB* below).
+- Large-scale runs (≥ 2 GB of data, 10 M and 50 M keys) on the benchmark
+  machine; CI runs a scaled-down smoke version of the same scripts so they
+  keep working.
 
 ### M6 — storage-vector ☐
 
@@ -129,6 +137,415 @@ benchmark goals hold.
 - Zite beats SQLite on bulk insert, point lookup, range scan, mixed OLTP,
   vector top-k and graph k-hop under matching durability settings, or the
   report says plainly where it does not.
+
+## Compression module (optional)
+
+Status: proposed, not scheduled. Owner decisions: open questions 18–20.
+
+Why: smaller files, fewer bytes read and written (WAL, checkpoint,
+backups), and faster reads whenever decompressing a page is cheaper than
+reading it from disk (cold caches, slow disks, data sets larger than RAM).
+It costs CPU on writes and on cache misses, and it helps little for small,
+random or already-compressed data, so it is off by default and measured
+before any default changes.
+
+### Scope and configuration
+
+- Off by default. A build without the module contains no compression code.
+- Settings at three levels; the most specific one wins:
+  - **Database**: a default codec and level chosen at creation or in the
+    config (`compression=zstd:3` in the connection string), stored in the
+    file.
+  - **Table or collection**: `CREATE TABLE t (...) WITH (compression =
+    'lz4')`; `ALTER TABLE ... SET (compression = ...)` applies to new writes
+    only.
+  - **Page (or value)**: every stored unit records whether it is compressed
+    and with which codec, so units written under different settings coexist
+    and changing a setting never forces a rewrite. The writer stores a unit
+    raw when compression does not save a configurable minimum.
+- Codecs: `none`, `lz4`, `zstd` (with a level). Codecs are pluggable: each
+  one is a module with a numeric codec id that is part of the file format.
+
+### Module interface
+
+Compression follows the same module model as engines and type packs:
+
+1. **Build time**: `-Dcompress-lz4=true`, `-Dcompress-zstd=true`, both off
+   by default.
+2. **Open time**: the config or connection string enables a compiled-in
+   codec; the module registry checks presence and API version.
+3. **In the file**: the database records the codecs its data uses as
+   required modules. Opening a file that uses `zstd` with a build that lacks
+   it fails with an error naming the module instead of returning garbage.
+
+The interface (`src/compress/api.zig`, versioned like
+`src/storage/api.zig`): codec id and name, API version,
+`maxCompressedLen(n)`, `compress(src, dst, level)` and `decompress(src,
+dst)`, where `dst` has the exact expected length and any mismatch or
+malformed input is an error, never a crash or an overrun. Zstd dictionaries
+(trained per table) are a later option.
+
+Dependencies: the pinned Zig 0.17.1 standard library has a Zstd decoder but
+no Zstd encoder and no LZ4, so the module would build the reference C
+libraries (LZ4: BSD-2-Clause; Zstd: BSD-3-Clause or GPLv2, used under BSD)
+from pinned sources through `build.zig.zon` (open question 20).
+
+### Unit of compression
+
+| Unit | Disk savings with today's fixed-size pages | Cost | Notes |
+| --- | --- | --- | --- |
+| Page (whole payload) | None, unless the file system supports hole punching or a page-mapping layer stores variable-size pages | Cheap per page, but real savings need the mapping layer | The page cache holds uncompressed pages |
+| Record or value (inline in a leaf, above a size threshold) | Yes: more cells fit in a page | CPU per value; poor ratio on small rows without dictionaries | Also possible under LMDB (option A below) |
+| Large values (overflow chains) | Yes: fewer overflow pages | Each value compressed once, before it is split into pages | Biggest win for text, JSON and blobs; simplest to build |
+
+Proposal (open question 18): start with large values and inline values
+above a threshold; research page-level compression only if benchmarks show
+it pays for a page-mapping layer (or for hole punching on the supported
+platforms).
+
+### Page format
+
+The page header's flags byte (offset 5) is reserved and always written as 0
+today (`src/pager/format.zig:14` and `:97`, added by the `m1/pager` PR).
+Proposed use:
+
+- bit 0: the page holds compressed data (its whole payload for page-level
+  compression, some of its values for value-level compression);
+- bits 1–3: codec id (0 = none);
+- bits 4–7: reserved, 0;
+- page-level compression only: the reserved bytes 6–7 hold the stored
+  payload length (it fits: the payload is under 64 KiB at the largest page
+  size).
+
+The page header itself (checksum, type, page number, LSN) is never
+compressed, so recovery, checkpoint and the integrity check can read it
+without a codec. Value-level compression also marks each compressed value
+in its cell header. Using the flags changes the meaning of format-1 files,
+so it lands with a format version bump (there is no compatibility promise
+before v1.0) and a required-module record.
+
+### Checksums
+
+Proposed (open question 19): the CRC-32C covers the bytes as stored, that
+is after compression. Corruption is then caught before any decompressor
+sees the data (a decoder is attack surface for damaged or hostile files),
+the integrity check and backups can verify pages without the codec, and WAL
+frames are checked the same way. Zstd's own content checksum is turned off
+as redundant. Decoders still check the decompressed length and get fuzz
+targets.
+
+### WAL, LSN and recovery
+
+- The page cache holds uncompressed pages. A dirty page is compressed when
+  it is sealed for the WAL, so WAL frames carry the stored (compressed)
+  image: fewer bytes appended and fsynced per commit.
+- Recovery and checkpoint copy frames byte for byte and never decompress.
+  The LSN lives in the uncompressed header, so ordering does not change.
+- Alternative: keep WAL frames raw and compress only at checkpoint. That
+  takes compression off the commit path but makes the WAL larger.
+  Benchmarks decide (open question 19).
+- Encryption, if it is ever added, runs after compression.
+
+### Benchmarks
+
+Codecs `none`, `lz4`, and `zstd` at levels 1, 3 and 9, on JSON or text-like
+rows, numeric rows, random (incompressible) bytes and float vectors.
+
+| Metric | How |
+| --- | --- |
+| Compression ratio | Logical bytes / file bytes; WAL bytes per commit |
+| CPU | User + system time per operation; ns per byte to compress and to decompress |
+| Read latency | p50/p99 with a warm and with a cold cache |
+| Write cost | Throughput and commit latency p50/p99 |
+| File size | After load and after updates |
+
+They run in the M5 harness at the scale defined for the storage engine
+study below.
+
+### Milestones
+
+Interface and format hooks are designed in M3, with the module system. The
+implementation is an optional module after M5, so it is measured from the
+first day, and in M9 at the latest. The engine choice limits the scope:
+under LMDB (option A below) only value-level compression is possible.
+
+## Storage engine: LMDB or a Zite engine
+
+Status: open (question 14). Work on the current design (pager + WAL, the
+`m1/*` PRs) continues while the study runs; nothing above the storage API
+may depend on which option wins.
+
+### Option A: LMDB as the storage layer
+
+| Area | What the study checks |
+| --- | --- |
+| Zig integration | LMDB is C (`mdb.c`, `midl.c`). Build it with `build.zig` from pinned sources in `build.zig.zon` and call it through `@cImport` or hand-written `extern` declarations; check cross-compilation for every CI target and for the C ABI build. |
+| License | OpenLDAP Public License 2.8, a permissive BSD-style license. Expected to be compatible with shipping Zite under MIT as long as the OLDAP notice is kept in source and binary distributions; the owner confirms. |
+| mmap and map size | The map size is set when the environment opens and can only grow while no transaction is active; a full map fails writes (`MDB_MAP_FULL`). Needs a growth policy. I/O errors on mapped pages arrive as signals (SIGBUS) or Windows exceptions. On 32-bit targets the address space caps the database well below 4 GB (see open question 2). |
+| Write amplification and file growth | Copy-on-write rewrites every page on the root-to-leaf path on each commit, plus a meta page, with two fsyncs per durable commit. Freed pages are reused only once no reader can see them, so long-lived readers grow the file, and the file never shrinks without a compacting copy. Measure bytes written per logical byte. |
+| Platforms | Linux, macOS and Windows (also BSD, Android, iOS). Check file preallocation and growth on Windows, and network or unusual file systems. |
+| Fit with Zite | LMDB has no WAL: it replaces Zite's pager, WAL and page format. All engines (storage-rel, storage-vector, storage-graph) become named databases in one LMDB environment, which keeps one atomic transaction across engines. Lost or to be rebuilt on top: per-page CRC-32C checksums and page-number checks (LMDB 0.9 has none), page-level compression, Zite's file header and required-modules record, the fault-injecting file layer and its crash tests, and control of the format. Keys are limited to 511 bytes by default (dupsort values too). HNSW graphs and adjacency lists sit on key/value pairs instead of engine-owned pages. |
+| Dependency policy | A C dependency in the core: pinned version, listed in `docs/toolchain.md`, upgraded in dedicated PRs. |
+
+### Option B: a Zite engine as a full alternative to LMDB
+
+It must provide:
+
+- **Cursors**: seek (exact and greater-or-equal), next, prev, first, last,
+  bounded ranges; a cursor stays valid across its own transaction's writes.
+- **Transactions, including nested ones**: one writer; child transactions
+  as savepoints, built as a stack of dirty-page overlays merged into the
+  parent on commit and dropped on abort. They also back SQL `SAVEPOINT`.
+- **MVCC readers**: one writer and many snapshot readers (decided
+  2026-12-12).
+- **Several named databases in one file**: a catalog tree mapping names to
+  root pages, one tree per table, index or collection, all inside one
+  atomic transaction.
+- **A dupsort equivalent** (several sorted values per key). Proposed:
+  composite keys (key followed by value) in the same tree first, which
+  non-unique secondary indexes need anyway; sub-trees per key only if
+  benchmarks ask for them.
+- **Range scans** (already planned in M1).
+- **Hot copy and backup**: a consistent copy taken from a reader snapshot
+  while the writer continues (see *Backup* under *Other gaps*).
+
+Design variants to compare (open question 16):
+
+| Variant | For | Against |
+| --- | --- | --- |
+| B1: page cache + WAL (the current design, like SQLite in WAL mode) | Sequential WAL appends and one fsync per commit; group commit; checksums and page-level compression fit naturally; memory bounded by the cache size; one WAL shared by all engines | Pages written twice (WAL, then checkpoint); readers find pages through the WAL index; checkpoint pauses; the WAL grows while old readers are open |
+| B2: mmap reads + copy-on-write B+tree (like LMDB) | Zero-copy reads; no checkpoint; simple recovery (latest valid meta page); no double write | Whole path rewritten per commit; two fsyncs per durable commit; file growth with long readers; I/O errors arrive as signals; the OS owns the page cache; zero-copy reads conflict with page-level compression, encryption and checksum-on-read; 32-bit limits |
+
+A hybrid (B1 with an mmap read path for the main file) is worth one
+benchmark run as well.
+
+### Selection criterion
+
+The option that is faster and uses fewer resources (CPU, RAM, disk I/O,
+file size) under matching durability settings wins. Proposed rule (open
+question 15): an option wins if, at both 10 M and 50 M keys, it leads on
+most decisive metrics and is no more than 10 % behind on any of them;
+otherwise the owner decides from the published table, weighing what option
+A gives up (checksums, page-level compression, control of the format).
+
+### Benchmarks required before the decision
+
+Only large-scale runs count:
+
+- at least 2 GB of data per run;
+- 10 M and 50 M keys;
+- realistic key and value sizes. Proposed profiles:
+
+| Profile | Keys | Values | Data at 10 M / 50 M keys |
+| --- | --- | --- | --- |
+| S | 16 B (u64 + random suffix) | 200 B | ≈ 2.2 GB / 10.8 GB |
+| M | 24–40 B, text-like | 100–1000 B, mean ≈ 400 B | ≈ 4.3 GB / 21.6 GB |
+| L (supplementary: overflow, compression) | 16 B | 8 KiB | ≈ 4.1 GB at 500 K keys |
+
+Each profile also runs once with the data set larger than the memory
+available to the process (a cgroup limit on Linux), so cache misses are
+measured and not only warm-cache speed.
+
+Decisive metrics:
+
+| Area | Measurement |
+| --- | --- |
+| Writes | Sequential and random key order; batched (bulk load in one transaction, and 1,000 writes per transaction) and one transaction per write on a preloaded database; throughput and commit latency p50/p99 |
+| Random reads | Point lookups of present and missing keys; throughput with one and with N reader threads; latency p50/p99 |
+| Cursor | Full scan (keys/s and MB/s); range scans of 100 and 10,000 keys from random start keys |
+| Memory | Peak RSS and page cache use (cgroup memory statistics), counting mapped pages on every side so the comparison is fair |
+| File size | After load, after 50 % random updates and deletes, and after compaction; bytes written per logical byte (write amplification) |
+
+CPU time per operation (user + system) is recorded with every run.
+
+Comparisons use matching durability. Proposed mapping (open question 17),
+with each row's real guarantee verified and written down by the study:
+
+| Zite | LMDB | SQLite (WAL mode) | RocksDB |
+| --- | --- | --- | --- |
+| `full` | default flags (sync on commit) | `synchronous=FULL` | WAL on, `sync=true` per write |
+| `normal` | `MDB_NOMETASYNC` | `synchronous=NORMAL` | WAL on, `sync=false`, WAL synced periodically |
+| `off` | `MDB_NOSYNC` | `synchronous=OFF` | WAL on, `sync=false`, never synced |
+
+- LMDB at every scale; SQLite where it fits (a `WITHOUT ROWID` key/value
+  table); RocksDB with documented options (block cache equal to the other
+  engines' cache budget, compression off unless the run is about
+  compression).
+- Same machine, file system and memory budget for every engine; caches
+  dropped before cold runs.
+
+Deliverables:
+
+- Reproducible scripts: Python orchestration (data sets generated from a
+  fixed seed; environment captured: CPU, kernel, file system, library
+  versions, build flags) driving thin native drivers per engine (Zig for
+  Zite and LMDB, the C API for SQLite, C++ for RocksDB) so binding overhead
+  does not skew the results.
+- Results committed as raw JSON per run plus a Markdown table generated
+  from it.
+- The decision recorded in the *Decisions* table with a link to the
+  results.
+
+LMDB, RocksDB and SQLite are benchmark-only dependencies here: pinned in
+the benchmark setup, listed in `docs/toolchain.md`, and not linked into
+Zite unless option A wins.
+
+### Milestone
+
+The study runs during M1, alongside `m1/wal` and `m1/btree` (option B needs
+them to exist), as its own PR (proposed branch `m1/engine-study`). The
+decision is needed before M2 builds on the storage layer and at the latest
+before M3 freezes the storage API.
+
+## LMDB feature comparison
+
+| LMDB feature | Zite plan status | Milestone |
+| --- | --- | --- |
+| mmap B+tree | Not planned: Zite reads pages through its own page cache (`m1/pager`, in review). An mmap read path is variant B2 or the hybrid in the engine study. | M1 (study) |
+| Copy-on-write MVCC | Different approach: snapshots come from the WAL (a reader sees pages as of its WAL position) and main-file pages are updated in place at checkpoint. Copy-on-write is variant B2. | M1 |
+| One writer, many readers | Planned (decided 2026-12-12). | M1–M2 |
+| Crash safety without a WAL | Not planned: crash safety comes from the WAL plus per-page checksums. The pager alone (`m1/pager`) is durable but not atomic. | M1 (`m1/wal`) |
+| Nested transactions | Not in the plan yet. Proposed as savepoints (child dirty-page overlays) that also back SQL `SAVEPOINT`. | M2 |
+| Named databases | Partly: one file holds many tables and indexes through the catalog. A catalog tree of named B+trees is proposed for option B. | M1 (`m1/btree`) – M2 (catalog) |
+| dupsort | Not planned as such. Proposed through composite keys in storage-rel (needed for non-unique secondary indexes). | M1–M2 |
+| Cursors | Planned in the storage API (scan, seek, range bounds). The full cursor contract (prev, last, behaviour after writes) is to be written down in `m1/storage-api`. | M1 |
+| Environment and map size limits | No map size in the page-cache design. Zite's own limits (page count, key and value size, cache size) are listed under *Limits and resource settings*. | M1–M3 |
+| Hot backup (`mdb_env_copy`) | Not in the plan yet. Proposed as an online copy from a reader snapshot (see *Backup*). | M2 (primitive), M4 (API) |
+
+## Other gaps
+
+Each item gives a proposal and the milestone it belongs to; the decisions
+the owner must take are open questions below.
+
+### Backup: hot copy, dump, export
+
+Proposal (open question 24):
+
+- **Hot copy**: copy every page of a reader snapshot into a new file while
+  the writer keeps going, then sync it (like `sqlite3_backup` and
+  `mdb_env_copy`). A compacting variant skips free pages and doubles as
+  vacuum. Pager primitive in M2 (once snapshot readers exist); Zig and C API
+  in M4.
+- **Dump**: a SQL text dump (`CREATE` and `INSERT` statements) that does not
+  depend on the file format, so it is also the migration path before v1.0.
+  It needs a command-line tool, which the plan does not have yet; proposed:
+  a small `zite` CLI in M4.
+- **Export**: CSV and JSON per table or per query (for example
+  `COPY ... TO`), M4 or later.
+- Tests: a backup taken during concurrent writes opens and passes the
+  integrity check; dump and restore round-trips.
+
+### Vacuum and compaction
+
+Today the freelist never shrinks the file and spends one page per free page
+(see the `m1/pager` limitations). Proposal (open question 25):
+
+- Truncate trailing free pages at checkpoint: cheap and automatic; an M1
+  follow-up after `m1/wal`.
+- A compact freelist (trunk pages that list many free pages) before files
+  get large; M1–M2.
+- `VACUUM` and `VACUUM INTO 'file'`: rewrite live pages into a new, compact
+  file (sharing code with the compacting hot copy) and replace the old file
+  atomically; M2–M4.
+- Benchmarks report file size before and after compaction.
+
+### File format migration
+
+Before v1.0 the format version must match exactly (adopted provisionally in
+`m1/pager`). Proposal (open question 22):
+
+- Before v1.0: dump and restore is the supported way to move between
+  versions, and release notes say when the format changed.
+- Before compression, encryption or other optional on-disk features land
+  (M3): feature flags in the header in three sets, *compatible* (old builds
+  may open the file), *read-only compatible* (old builds may open it
+  read-only) and *incompatible* (old builds must refuse it), next to the
+  required-modules record.
+- From v1.0: in-place upgrades for metadata-only changes, an offline
+  `zite migrate` for incompatible ones, and a committed corpus of database
+  files from every released format version that each build must open (or
+  refuse cleanly).
+
+### Encryption at rest
+
+Proposal (open question 21): a non-goal for v0.1, added to the
+architecture's non-goals once confirmed, with one format hook reserved now:
+a per-database number of reserved bytes at the end of every page, chosen at
+creation (like SQLite's reserved space). A later optional module could then
+add page-level authenticated encryption (AES-256-GCM or XChaCha20-Poly1305,
+nonce derived from page number and LSN, tag in the reserved bytes, key
+passed at open time and never stored in the file), applied after
+compression, without a format break.
+
+### Large values and overflow pages
+
+Not in the plan yet, and storage-rel needs it from its first version: a
+`vector(768)` of float32 is 3 KiB, most of a 4 KiB page. Proposal (open
+question 23), in `m1/btree`:
+
+- A value above a threshold (proposed: chosen so a leaf always holds at
+  least four cells) keeps a prefix in the leaf and moves the rest to a chain
+  of overflow pages, a new page type with the normal header, checksum and
+  LSN. Contiguous runs of pages (as LMDB does) are an alternative to
+  measure.
+- Until overflow pages land, an oversized value fails with a named error.
+- Interactions: compression compresses the whole value before it is split;
+  vacuum and the integrity check walk overflow chains; deleting a row frees
+  its chain.
+
+### Limits and resource settings
+
+| Setting or limit | Proposal | Milestone |
+| --- | --- | --- |
+| Page cache size | Configurable in bytes (`cache_size=64MiB`) as well as in pages. Today `Options.cache_pages` defaults to 1024 pages (4 MiB), probably too small as a default. | M1; connection string in M3 |
+| Maximum database size | 2^32 pages (u32 page numbers): 16 TiB with 4 KiB pages, 256 TiB with 64 KiB pages | M1 (documented) |
+| Maximum key size | Small enough that a leaf holds at least four keys (about 1 KiB with 4 KiB pages) | M1 (`m1/btree`) |
+| Maximum value size | 1 GiB (like PostgreSQL), through overflow pages | M1 (`m1/btree`) |
+| WAL size | Auto-checkpoint threshold, and a hard cap with a clear error | M1 (`m1/wal`) |
+| Readers | Maximum number of concurrent snapshot readers, if reader slots are fixed | M1–M2 |
+| Query memory | Memory limit for sorts and hash joins before they spill | M2 |
+
+Key and value limits are part of open question 23. All limits are
+documented in one place (`docs/limits.md`), enforced with named errors and
+tested at the boundary.
+
+### Observability
+
+Proposal (open question 26):
+
+- **Counters**: pages read and written; cache hits, misses and evictions;
+  WAL frames and bytes; fsyncs; checkpoints and their duration; commits and
+  rollbacks; active readers and the age of the oldest snapshot (which drives
+  WAL growth); compression ratio when enabled. Cheap enough to stay on in
+  release builds. Pager counters in M1 (the benchmarks need them), engine
+  and SQL counters in M2.
+- **Access**: a stats struct in the Zig driver and `zite_stats()` in the C
+  ABI (M4); a SQL view (for example `zite_stats`) in M2–M3.
+- **Logs**: the library never writes to stdout or stderr. It calls an
+  optional log callback with a level and a message (M4). Statement tracing
+  hooks come later.
+
+### Integrity check
+
+Proposal (open question 27): a check like SQLite's `PRAGMA
+integrity_check`, run on a read snapshot so it works on a live database.
+
+- Quick mode: every page's checksum and page number.
+- Full mode: the freelist chain (no cycles, length matches the header);
+  every page reachable exactly once (from a tree root, an overflow chain or
+  the freelist); B+tree invariants (key order, balanced depth, separator
+  keys); index entries match table rows; catalog consistency.
+- Page-level checks in M1 (every crash test ends with one), structural
+  checks in `m1/btree`, index and catalog checks in M2, exposed through the
+  driver, the C ABI and SQL in M4.
+
+### Benchmarks against LMDB and RocksDB in M5
+
+M5 compares only against SQLite today. Proposal (the lines added to M5
+above): LMDB and RocksDB become key/value baselines with the durability
+mapping and scale rules of the storage engine study, reusing its scripts;
+SQLite stays the SQL-level baseline. Milestone: M5, where the study's
+scripts become the start of the harness.
 
 ## Open design questions
 
@@ -170,6 +587,55 @@ Resolved questions move to *Decisions* below.
    crates.io, header `zite.h`; are those names available and approved?
 13. **Repository visibility and release cadence**. The repo is public now;
    when do we tag v0.0.x pre-releases?
+14. **Storage engine: LMDB or a Zite engine** [end of M1, before M2].
+   Proposed: keep building the current design (variant B1) while the study
+   runs and decide only from the large-scale benchmark results; record the
+   choice and the results in *Decisions*.
+15. **Engine selection rule** [M1, before the study's runs]. Proposed: an
+   option wins if it leads on most decisive metrics at both 10 M and 50 M
+   keys and is no more than 10 % behind on any; otherwise the owner decides
+   from the table. Is 10 % the right margin, and do non-performance factors
+   (checksums, compression, control of the format) count?
+16. **Own-engine variant** [M1, during the study]. Proposed: benchmark B1
+   (WAL + page cache) and B1 with an mmap read path; prototype B2
+   (copy-on-write) only if B1 loses to LMDB on reads by more than the
+   margin of question 15.
+17. **Comparison settings** [M1 for the study, M5 for published reports].
+   Proposed: the durability mapping in the storage engine study; the latest
+   LMDB 0.9.x and RocksDB releases and the M5 SQLite baseline version;
+   RocksDB compression off unless the run is about compression. Is the
+   benchmark machine of question 9 available for the study?
+18. **Compression unit and schedule** [M3]. Proposed: large and inline
+   values first; page-level compression only if benchmarks justify a
+   page-mapping layer; interface in M3, implementation after M5. Is
+   compression in scope for v0.1 at all?
+19. **Checksums and WAL with compression** [M3]. Proposed: CRC-32C over the
+   stored (compressed) bytes; WAL frames carry compressed images; compare
+   with compress-at-checkpoint in benchmarks.
+20. **Codec dependencies** [M3]. Proposed: LZ4 and Zstd C sources pinned in
+   `build.zig.zon`, both off by default; Zig's standard Zstd decoder only if
+   it matches the C library's speed.
+21. **Encryption at rest** [M3]. Proposed: a non-goal for v0.1; reserve
+   per-page bytes now so a module can add it later without a format break.
+22. **Format migration and feature flags** [M3]. Proposed: dump and restore
+   before v1.0; compatible, read-only-compatible and incompatible feature
+   flags in the header from M3; in-place upgrades and a corpus of old files
+   from v1.0.
+23. **Overflow pages and size limits** [M1, `m1/btree`]. Proposed: overflow
+   chains with a threshold that keeps at least four cells per leaf; maximum
+   key about a quarter of the page payload; maximum value 1 GiB; at most
+   2^32 pages.
+24. **Backup, dump and a CLI** [M4]. Proposed: hot copy from a reader
+   snapshot (pager primitive in M2, API in M4), a SQL text dump, and a small
+   `zite` CLI in M4 to run them. Is a CLI in scope for v0.1?
+25. **Vacuum** [M2]. Proposed: automatic truncation of trailing free pages
+   at checkpoint; explicit `VACUUM` and `VACUUM INTO` for full compaction;
+   no automatic full vacuum.
+26. **Observability surface** [M4]. Proposed: always-on counters, a stats
+   struct and `zite_stats()`, a SQL stats view and a log callback; the
+   library itself prints nothing.
+27. **Integrity check surface** [M4]. Proposed: quick and full modes, run
+   online on a snapshot, available from the driver, the C ABI and SQL.
 
 ## Decisions
 
@@ -193,3 +659,7 @@ Resolved questions move to *Decisions* below.
 | 9 | Coverage target (85%) hard to reach for I/O error paths | Target missed | Fault injection makes error paths testable; measure coverage from M1 |
 | 10 | CI cost and time (matrix × crash tests × bindings × benchmarks) | Slow feedback | Split fast PR checks from nightly heavy jobs; cache toolchains via mise |
 | 11 | Licensing of third-party corpora (SQLite sqllogictest, TPC-C-like workloads) | Legal issues | SQLite's corpus is public domain; write our own TPC-C-like workload rather than copying the spec's text or kits |
+| 12 | The storage engine decision comes after code above the pager depends on it | Rework in M2 and later | Run the study during M1; keep everything above the storage API engine-neutral; decide before M2 (open question 14) |
+| 13 | Adopting LMDB drops properties the current design relies on (per-page checksums, page-level compression, the fault-injecting file layer, control of the format) | Weaker corruption detection; features rebuilt on top | The study lists each loss explicitly; the selection rule weighs them (open question 15) |
+| 14 | Large-scale benchmarks (≥ 2 GB, 50 M keys) do not fit CI runners | Results not reproducible, or never rerun | Scripted setup on the benchmark machine (open question 9); environment captured in every result; a scaled-down smoke run in CI |
+| 15 | Decompressors are attack surface for damaged or hostile files | Crashes or memory errors on bad input | Checksum before decompressing, exact length checks, a fuzz target per codec |

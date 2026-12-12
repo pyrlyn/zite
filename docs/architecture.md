@@ -206,6 +206,29 @@ A database file records which modules its tables need; opening it without
 them fails with an error naming the missing module, rather than corrupting
 data.
 
+### Compression module — Proposed
+
+An optional module, off by default, with pluggable codecs (`none`, `lz4`,
+`zstd`) chosen per database and per table, and recorded per page or value
+so mixed settings coexist. It follows the three steps above: compiled in
+with a build option, enabled at open time, and recorded in the file as a
+required module. Page headers stay uncompressed; checksums cover the
+stored (compressed) bytes; WAL frames carry the stored image, so recovery
+never decompresses. The page flags byte, reserved today, marks compressed
+pages. Unit of compression, checksum order and schedule are open questions
+in the plan (*Compression module*).
+
+## Storage layer choice — Proposed
+
+The plan's storage engine study compares two options before M2 builds on
+the storage layer: LMDB as the storage layer (it would replace the pager,
+WAL and page format above, with every engine as a named database in one
+LMDB environment), or a Zite engine that matches LMDB's features (cursors,
+nested transactions, snapshot readers, named databases, dupsort, range
+scans, hot copy). The faster option with the lower resource use wins, on
+benchmarks of at least 2 GB and 10 M to 50 M keys. Until the decision, the
+design described in this document (pager + WAL) is the working default.
+
 ## SQLite compatibility
 
 An optional module, off by default: SQLite dialect quirks and type affinity,
