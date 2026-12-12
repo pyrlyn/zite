@@ -1,0 +1,13 @@
+# Zig build outputs
+.zig-cache/
+zig-out/
+zig-pkg/
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
