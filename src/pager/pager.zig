@@ -1,17 +1,21 @@
-//! The pager: page-level access to a database file.
+//! The pager: transactional page-level access to a database.
 //!
 //! The pager reads pages through the page cache, verifies every page it
 //! reads (checksum and page number), hands out pinned `Page` handles,
-//! allocates and frees pages through a freelist, and writes dirty pages
-//! back on `flush`.
+//! allocates and frees pages through a freelist, and makes changes atomic
+//! and durable through the write-ahead log (`wal.zig`):
 //!
-//! Durability in this milestone step: `flush` writes dirty pages, then the
-//! header page, then syncs. That is durable once `flush` returns, but it is
-//! **not atomic**: a crash during `flush`, or a dirty page evicted from the
-//! cache before `flush`, can leave a mix of old and new pages. Torn pages are
-//! always detected on read (`error.ChecksumMismatch`), never returned as
-//! data. The WAL (next M1 step) makes commits atomic by sending all writes
-//! through the log instead of the main file.
+//! * Changes stay in the cache (or, if evicted, in uncommitted WAL frames)
+//!   until `commit`, which appends the remaining dirty pages and a commit
+//!   frame carrying the new header page. A crash before the commit frame
+//!   is in the log loses the whole transaction; after it, keeps all of it.
+//! * `rollback` discards the open transaction.
+//! * `checkpoint` copies committed pages from the log into the main file
+//!   and empties the log. It also runs automatically after a commit once
+//!   the log holds `Options.autocheckpoint_frames` frames.
+//!
+//! The main file is written only by checkpoint, so a crash never leaves it
+//! with a page the log cannot replace.
 //!
 //! Not thread-safe. The transaction manager will serialize access (single
 //! writer, many readers; see docs/architecture.md).
@@ -19,6 +23,7 @@
 const std = @import("std");
 const format = @import("format.zig");
 const cache_mod = @import("cache.zig");
+const wal_mod = @import("wal.zig");
 const vfs = @import("../os/vfs.zig");
 
 const PageNumber = format.PageNumber;
@@ -26,9 +31,27 @@ const PageType = format.PageType;
 const DatabaseHeader = format.DatabaseHeader;
 const PageCache = cache_mod.PageCache;
 const FrameIndex = cache_mod.FrameIndex;
+const Wal = wal_mod.Wal;
 
 /// Default cache size in pages (4 MiB at the default page size).
 pub const default_cache_pages: u32 = 1024;
+
+/// Default log size, in frames, that triggers an automatic checkpoint
+/// (about 4 MiB at the default page size).
+pub const default_autocheckpoint_frames: u32 = 1000;
+
+/// When the pager calls `sync`. Mirrors SQLite's `synchronous` pragma in
+/// WAL mode so benchmarks compare like with like.
+pub const Synchronous = enum {
+    /// Never sync. Fastest; a power loss can lose committed transactions
+    /// or corrupt the database.
+    off,
+    /// Sync the log only before a checkpoint. A power loss can lose recent
+    /// commits but never corrupts the database.
+    normal,
+    /// Sync the log on every commit. A commit that returned is durable.
+    full,
+};
 
 pub const Options = struct {
     /// Page size for a new database. Ignored by `open`, which uses the
@@ -36,16 +59,21 @@ pub const Options = struct {
     page_size: u32 = format.default_page_size,
     /// Number of pages the cache holds. At least `cache.min_capacity`.
     cache_pages: u32 = default_cache_pages,
+    synchronous: Synchronous = .full,
+    /// Checkpoint after a commit once the log holds at least this many
+    /// frames. 0 disables automatic checkpoints.
+    autocheckpoint_frames: u32 = default_autocheckpoint_frames,
 };
 
-pub const Error = vfs.Error || format.PageError || DatabaseHeader.DecodeError || PageCache.Error || error{
-    /// The file ended before a page the header says exists.
+pub const Error = vfs.Error || format.PageError || DatabaseHeader.DecodeError || PageCache.Error || wal_mod.Error || error{
+    /// A file ended before a page the header says exists.
     ShortRead,
     /// The page number is 0 (reserved for the header) or past the end.
     PageOutOfRange,
     /// The database already has the maximum number of pages.
     DatabaseFull,
-    /// The page is still pinned and cannot be freed.
+    /// The page is pinned: it cannot be freed, and commit, rollback and
+    /// checkpoint need every page released first.
     PagePinned,
     /// The page is already on the freelist. Freeing it again would link the
     /// freelist to itself and hand the same page out twice.
@@ -53,7 +81,9 @@ pub const Error = vfs.Error || format.PageError || DatabaseHeader.DecodeError ||
     /// The freelist disagrees with the header: a link points outside the
     /// file, or the chain length does not match the stored count.
     CorruptFreelist,
-    /// `create` was given a file that is not empty.
+    /// `checkpoint` was called with uncommitted changes.
+    TransactionActive,
+    /// `create` was given a database file that is not empty.
     FileNotEmpty,
     /// An option is out of range.
     InvalidOptions,
@@ -62,71 +92,127 @@ pub const Error = vfs.Error || format.PageError || DatabaseHeader.DecodeError ||
 pub const Pager = struct {
     allocator: std.mem.Allocator,
     file: vfs.File,
+    wal: Wal,
+    /// The header as the open transaction sees it.
     header: DatabaseHeader,
+    /// The header as of the last commit; restored by rollback.
+    committed_header: DatabaseHeader,
     header_dirty: bool,
     cache: PageCache,
+    synchronous: Synchronous,
+    autocheckpoint_frames: u32,
+    /// One page of scratch space for the header page and checkpoints.
+    scratch: []u8,
+    /// Error from the last automatic checkpoint, if it failed. The commit
+    /// that triggered it still succeeded; the next commit retries.
+    last_checkpoint_error: ?Error = null,
+    /// Successful checkpoints since this pager was opened.
+    checkpoint_count: u64 = 0,
 
-    /// Creates a new, empty database in `file`, which must be empty. The
-    /// header is written and synced before this returns.
-    pub fn create(allocator: std.mem.Allocator, file: vfs.File, options: Options) Error!Pager {
+    /// Creates a new, empty database. `file` must be empty; `wal_file` is
+    /// truncated. Both are synced before this returns (unless
+    /// `synchronous` is `off`).
+    pub fn create(allocator: std.mem.Allocator, file: vfs.File, wal_file: vfs.File, options: Options) Error!Pager {
         if (!format.isValidPageSize(options.page_size)) return error.InvalidOptions;
         if (options.cache_pages < cache_mod.min_capacity) return error.InvalidOptions;
         if (try file.length() != 0) return error.FileNotEmpty;
+        const sync_files = options.synchronous != .off;
 
-        var self: Pager = .{
-            .allocator = allocator,
-            .file = file,
-            .header = .{
-                .page_size = options.page_size,
-                .page_count = 1,
-                .freelist_head = format.null_page,
-                .freelist_count = 0,
-                .change_counter = 0,
-            },
-            .header_dirty = true,
-            .cache = try PageCache.init(allocator, options.page_size, options.cache_pages),
+        const header: DatabaseHeader = .{
+            .page_size = options.page_size,
+            .page_count = 1,
+            .freelist_head = format.null_page,
+            .freelist_count = 0,
+            .change_counter = 0,
         };
-        errdefer self.cache.deinit();
-        try self.flush();
+        // Reset the log before the main file gets a header: a log left over
+        // from an older database must never be replayed onto this one.
+        var wal = try Wal.create(allocator, wal_file, options.page_size, 0, sync_files);
+        errdefer wal.deinit();
+
+        var self = try init(allocator, file, wal, header, options);
+        errdefer self.deinitBuffers();
+        header.encodePage(self.scratch);
+        try file.writeAt(self.scratch, 0);
+        if (sync_files) try file.sync();
         return self;
     }
 
-    /// Opens an existing database. Fails with a specific error if the file
-    /// is not a Zite database, uses another format version, or has a
-    /// damaged header page.
-    pub fn open(allocator: std.mem.Allocator, file: vfs.File, options: Options) Error!Pager {
+    /// Opens an existing database and recovers every committed transaction
+    /// from its log. Fails with a specific error if the file is not a Zite
+    /// database, uses another format version, or has a damaged header page
+    /// that the log cannot replace.
+    pub fn open(allocator: std.mem.Allocator, file: vfs.File, wal_file: vfs.File, options: Options) Error!Pager {
         if (options.cache_pages < cache_mod.min_capacity) return error.InvalidOptions;
 
+        // The page size comes from the main file, or from the log if the
+        // main header was torn during a checkpoint.
         var probe: [DatabaseHeader.probe_size]u8 = undefined;
         const probe_read = try file.readAt(&probe, 0);
-        if (probe_read < probe.len) return error.NotADatabase;
-        const header = try DatabaseHeader.decode(&probe);
-
-        var self: Pager = .{
-            .allocator = allocator,
-            .file = file,
-            .header = header,
-            .header_dirty = false,
-            .cache = try PageCache.init(allocator, header.page_size, options.cache_pages),
+        var main_error: DatabaseHeader.DecodeError = error.NotADatabase;
+        const main_header: ?DatabaseHeader = if (probe_read < probe.len) null else DatabaseHeader.decode(&probe) catch |err| blk: {
+            main_error = err;
+            break :blk null;
         };
-        errdefer self.cache.deinit();
+        const page_size = if (main_header) |h| h.page_size else (try walPageSize(wal_file)) orelse return main_error;
 
-        // Verify the whole header page now that the page size is known.
-        // Frame 0 is free scratch space: nothing is cached yet.
-        const scratch = self.cache.data(0);
-        try self.readPage(format.header_page_number, scratch);
-        const page_header = try format.verify(scratch, format.header_page_number);
+        var wal = try Wal.open(allocator, wal_file, page_size, options.synchronous != .off);
+        errdefer wal.deinit();
+
+        // Placeholder header until the real one is read below.
+        var self = try init(allocator, file, wal, .{
+            .page_size = page_size,
+            .page_count = 1,
+            .freelist_head = format.null_page,
+            .freelist_count = 0,
+            .change_counter = 0,
+        }, options);
+        errdefer self.deinitBuffers();
+
+        const in_log = self.wal.findLatest(format.header_page_number) != null;
+        self.readPage(format.header_page_number, self.scratch) catch |err| switch (err) {
+            error.ShortRead => return if (main_header == null) main_error else err,
+            else => return err,
+        };
+        const page_header = try format.verify(self.scratch, format.header_page_number);
         if (page_header.page_type != .header) return error.UnexpectedPageType;
-
-        const needed = @as(u64, header.page_count) * header.page_size;
-        if (try file.length() < needed) return error.ShortRead;
+        const header = try DatabaseHeader.decode(self.scratch[0..DatabaseHeader.probe_size]);
+        if (header.page_size != page_size) return error.CorruptHeader;
+        if (in_log and self.wal.committed_page_count != header.page_count) return error.CorruptHeader;
+        self.header = header;
+        self.committed_header = header;
         return self;
     }
 
-    /// Releases memory. Does not flush: call `flush` first to keep changes.
+    fn init(allocator: std.mem.Allocator, file: vfs.File, wal: Wal, header: DatabaseHeader, options: Options) Error!Pager {
+        var cache = try PageCache.init(allocator, header.page_size, options.cache_pages);
+        errdefer cache.deinit();
+        const scratch = try allocator.alloc(u8, header.page_size);
+        return .{
+            .allocator = allocator,
+            .file = file,
+            .wal = wal,
+            .header = header,
+            .committed_header = header,
+            .header_dirty = false,
+            .cache = cache,
+            .synchronous = options.synchronous,
+            .autocheckpoint_frames = options.autocheckpoint_frames,
+            .scratch = scratch,
+        };
+    }
+
+    fn deinitBuffers(self: *Pager) void {
+        self.allocator.free(self.scratch);
+        self.cache.deinit();
+    }
+
+    /// Releases memory. Uncommitted changes are lost; committed ones are in
+    /// the log and are recovered by the next `open`.
     pub fn deinit(self: *Pager) void {
         std.debug.assert(self.cache.pinnedCount() == 0);
-        self.cache.deinit();
+        self.deinitBuffers();
+        self.wal.deinit();
         self.* = undefined;
     }
 
@@ -141,6 +227,11 @@ pub const Pager = struct {
 
     pub fn freePageCount(self: *const Pager) u32 {
         return self.header.freelist_count;
+    }
+
+    /// Committed frames currently in the log.
+    pub fn walFrames(self: *const Pager) u32 {
+        return self.wal.committed_frames;
     }
 
     /// Returns a pinned handle to an existing page. Release it with
@@ -214,19 +305,95 @@ pub const Pager = struct {
         self.header_dirty = true;
     }
 
-    /// Writes every dirty page and the header, then syncs the file.
-    pub fn flush(self: *Pager) Error!void {
+    /// True if the open transaction changed anything.
+    pub fn hasChanges(self: *const Pager) bool {
+        if (self.header_dirty or self.wal.hasPending()) return true;
+        for (self.cache.frames) |frame| {
+            if (frame.in_use and frame.dirty) return true;
+        }
+        return false;
+    }
+
+    /// Commits the open transaction: appends every dirty page and a commit
+    /// frame to the log, then syncs it if `synchronous` is `full`.
+    ///
+    /// If an error occurs before the commit frame is in the log, the
+    /// transaction is rolled back. If syncing fails after that, the
+    /// transaction is committed in memory but its durability is unknown;
+    /// reopen the database to learn what survived.
+    pub fn commit(self: *Pager) Error!void {
+        if (self.cache.pinnedCount() != 0) return error.PagePinned;
+        if (!self.hasChanges()) return;
+
+        const committed_before = self.wal.committed_frames;
+        var next_header = self.header;
+        next_header.change_counter +%= 1;
+        self.appendTransaction(next_header) catch |err| {
+            if (self.wal.committed_frames == committed_before) self.discardTransaction();
+            return err;
+        };
+        self.header = next_header;
+        self.committed_header = next_header;
+        self.header_dirty = false;
+
+        if (self.synchronous == .full) try self.wal.sync();
+        if (self.autocheckpoint_frames != 0 and self.wal.committed_frames >= self.autocheckpoint_frames) {
+            // The commit already succeeded; a failed checkpoint is retried
+            // after the next commit and reported through
+            // `last_checkpoint_error`.
+            self.checkpoint() catch |err| {
+                self.last_checkpoint_error = err;
+                return;
+            };
+        }
+    }
+
+    /// Discards the open transaction. Every page must be released first.
+    pub fn rollback(self: *Pager) Error!void {
+        if (self.cache.pinnedCount() != 0) return error.PagePinned;
+        self.discardTransaction();
+    }
+
+    /// Copies the latest committed version of every page in the log into
+    /// the main file, syncs it, and empties the log. Fails with
+    /// `error.TransactionActive` if there are uncommitted changes.
+    pub fn checkpoint(self: *Pager) Error!void {
+        if (self.hasChanges()) return error.TransactionActive;
+        if (self.wal.committed_frames == 0) return;
+        const sync_files = self.synchronous != .off;
+        // The log must be durable before the main file is overwritten: if
+        // the copy is torn by a crash, recovery rebuilds it from the log.
+        if (sync_files) try self.wal.sync();
+        var it = self.wal.latestCommitted();
+        while (it.next()) |entry| {
+            try self.wal.readFrame(entry.frame, self.scratch);
+            try self.file.writeAt(self.scratch, self.offsetOf(entry.page));
+        }
+        if (sync_files) try self.file.sync();
+        try self.wal.reset(sync_files);
+        self.last_checkpoint_error = null;
+        self.checkpoint_count += 1;
+    }
+
+    fn appendTransaction(self: *Pager, next_header: DatabaseHeader) Error!void {
         for (self.cache.frames, 0..) |frame, i| {
             if (frame.in_use and frame.dirty) try self.writeBack(@intCast(i));
         }
-        if (self.header_dirty) {
-            self.header.change_counter +%= 1;
-            const page = try self.allocator.alloc(u8, self.header.page_size);
-            defer self.allocator.free(page);
-            self.header.encodePage(page);
-            try self.file.writeAt(page, 0);
+        next_header.encodePage(self.scratch);
+        try self.wal.append(format.header_page_number, self.scratch, next_header.page_count);
+    }
+
+    fn discardTransaction(self: *Pager) void {
+        self.wal.rollback();
+        // Pages read back from uncommitted frames look clean in the cache,
+        // so drop everything rather than only dirty frames.
+        for (self.cache.frames, 0..) |frame, i| {
+            if (frame.in_use) {
+                self.cache.frames[i].dirty = false;
+                self.cache.discard(@intCast(i));
+            }
         }
-        try self.file.sync();
+        self.header = self.committed_header;
         self.header_dirty = false;
     }
 
@@ -234,8 +401,8 @@ pub const Pager = struct {
         return .{ .pager = self, .frame = index, .number = number };
     }
 
-    /// Gets a frame for `number` (not yet cached), writing back a dirty
-    /// victim first. The frame is returned pinned, with undefined bytes.
+    /// Gets a frame for `number` (not yet cached), writing a dirty victim
+    /// to the log first. The frame is returned pinned, with undefined bytes.
     fn claimFrame(self: *Pager, number: PageNumber) Error!FrameIndex {
         const index = try self.cache.victim();
         const frame = self.cache.frames[index];
@@ -244,20 +411,32 @@ pub const Pager = struct {
         return index;
     }
 
+    /// Appends a dirty page to the log as an uncommitted frame.
     fn writeBack(self: *Pager, index: FrameIndex) Error!void {
         const frame = &self.cache.frames[index];
         const bytes = self.cache.data(index);
         format.seal(bytes);
-        try self.file.writeAt(bytes, self.offsetOf(frame.page_number));
+        try self.wal.append(frame.page_number, bytes, 0);
         frame.dirty = false;
     }
 
+    /// Reads the newest version of a page: from the log if it has one,
+    /// otherwise from the main file.
     fn readPage(self: *Pager, number: PageNumber, buffer: []u8) Error!void {
+        if (self.wal.findLatest(number)) |frame| return self.wal.readFrame(frame, buffer);
         try self.file.readExactAt(buffer, self.offsetOf(number));
     }
 
     fn offsetOf(self: *const Pager, number: PageNumber) u64 {
         return @as(u64, number) * self.header.page_size;
+    }
+
+    /// Page size recorded in a valid WAL header, if any.
+    fn walPageSize(wal_file: vfs.File) Error!?u32 {
+        var bytes: [wal_mod.WalHeader.size]u8 = undefined;
+        if (try wal_file.readAt(&bytes, 0) != bytes.len) return null;
+        const header = wal_mod.WalHeader.decode(&bytes) orelse return null;
+        return header.page_size;
     }
 };
 
@@ -283,7 +462,7 @@ pub const Page = struct {
         return format.PageHeader.decode(self.bytes()).page_type;
     }
 
-    /// Records that the page changed and must be written by `flush`.
+    /// Records that the page changed and must be written by `commit`.
     pub fn markDirty(self: Page) void {
         self.pager.cache.markDirty(self.frame);
     }
@@ -294,20 +473,47 @@ pub const Page = struct {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Tests. Crash and recovery scenarios live in recovery_test.zig.
+
 const testing = std.testing;
 const MemFile = vfs.MemFile;
 
 /// First page type available to storage engines; tests use it as a
 /// stand-in for a real engine's pages.
-const test_page_type = PageType.first_engine_type;
+pub const test_page_type = PageType.first_engine_type;
 const small_page_size = format.min_page_size;
+const small_options: Options = .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity };
 
-fn fillPattern(payload: []u8, seed: u64) void {
+/// A database and its log in memory.
+pub const TestFiles = struct {
+    db: MemFile,
+    wal: MemFile,
+
+    pub fn init() TestFiles {
+        return .{ .db = MemFile.init(testing.allocator), .wal = MemFile.init(testing.allocator) };
+    }
+
+    pub fn deinit(self: *TestFiles) void {
+        self.db.deinit();
+        self.wal.deinit();
+    }
+
+    pub fn create(self: *TestFiles, options: Options) Error!Pager {
+        return Pager.create(testing.allocator, self.db.file(), self.wal.file(), options);
+    }
+
+    pub fn open(self: *TestFiles, options: Options) Error!Pager {
+        return Pager.open(testing.allocator, self.db.file(), self.wal.file(), options);
+    }
+};
+
+pub fn fillPattern(payload: []u8, seed: u64) void {
     var prng = std.Random.DefaultPrng.init(seed);
     prng.random().bytes(payload);
 }
 
-fn matchesPattern(payload: []const u8, seed: u64) !bool {
+pub fn matchesPattern(payload: []const u8, seed: u64) !bool {
     const expected = try testing.allocator.alloc(u8, payload.len);
     defer testing.allocator.free(expected);
     fillPattern(expected, seed);
@@ -318,24 +524,32 @@ fn expectPattern(payload: []const u8, seed: u64) !void {
     try testing.expect(try matchesPattern(payload, seed));
 }
 
-test "create, write, flush, reopen" {
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
+fn allocateWithPattern(pager: *Pager, seed: u64) !PageNumber {
+    var page = try pager.allocate(test_page_type);
+    defer page.release();
+    fillPattern(page.payload(), seed);
+    return page.number;
+}
+
+fn expectPagePattern(pager: *Pager, number: PageNumber, seed: u64) !void {
+    var page = try pager.get(number);
+    defer page.release();
+    try expectPattern(page.payload(), seed);
+}
+
+test "create, write, commit, reopen" {
+    var files = TestFiles.init();
+    defer files.deinit();
 
     var numbers: [3]PageNumber = undefined;
     {
-        var pager = try Pager.create(testing.allocator, mem.file(), .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity });
+        var pager = try files.create(small_options);
         defer pager.deinit();
-        for (&numbers, 0..) |*number, i| {
-            var page = try pager.allocate(test_page_type);
-            defer page.release();
-            fillPattern(page.payload(), i);
-            number.* = page.number;
-        }
-        try pager.flush();
+        for (&numbers, 0..) |*number, i| number.* = try allocateWithPattern(&pager, i);
+        try pager.commit();
     }
 
-    var pager = try Pager.open(testing.allocator, mem.file(), .{ .cache_pages = cache_mod.min_capacity });
+    var pager = try files.open(small_options);
     defer pager.deinit();
     try testing.expectEqual(small_page_size, pager.pageSize());
     try testing.expectEqual(@as(PageNumber, 4), pager.pageCount());
@@ -347,37 +561,214 @@ test "create, write, flush, reopen" {
     }
 }
 
+test "commits live in the log until a checkpoint copies them" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(.{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity, .autocheckpoint_frames = 0 });
+    defer pager.deinit();
+
+    const seed = 5;
+    const number = try allocateWithPattern(&pager, seed);
+    const main_length = try files.db.file().length();
+    try pager.commit();
+    // Page and header frame are in the log; the main file is untouched.
+    try testing.expectEqual(main_length, try files.db.file().length());
+    try testing.expect(pager.walFrames() > 0);
+
+    try pager.checkpoint();
+    try testing.expectEqual(@as(u32, 0), pager.walFrames());
+    try testing.expectEqual(@as(u64, wal_mod.WalHeader.size), try files.wal.file().length());
+    try testing.expectEqual(@as(u64, pager.pageCount()) * small_page_size, try files.db.file().length());
+    try expectPagePattern(&pager, number, seed);
+}
+
+test "uncommitted changes are invisible after reopen" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    const kept_seed = 1;
+    const lost_seed = 2;
+    var kept: PageNumber = undefined;
+    {
+        var pager = try files.create(small_options);
+        defer pager.deinit();
+        kept = try allocateWithPattern(&pager, kept_seed);
+        try pager.commit();
+        // Enough uncommitted pages to force some into the log.
+        var i: u32 = 0;
+        while (i < cache_mod.min_capacity * 2) : (i += 1) _ = try allocateWithPattern(&pager, lost_seed);
+        try testing.expect(pager.wal.hasPending());
+    }
+    var pager = try files.open(small_options);
+    defer pager.deinit();
+    try testing.expectEqual(kept + 1, pager.pageCount());
+    try expectPagePattern(&pager, kept, kept_seed);
+}
+
+test "rollback restores the committed state, including evicted pages" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
+    defer pager.deinit();
+
+    const old_seed = 10;
+    const new_seed = 20;
+    const number = try allocateWithPattern(&pager, old_seed);
+    try pager.commit();
+    const committed_count = pager.pageCount();
+
+    {
+        var page = try pager.get(number);
+        defer page.release();
+        fillPattern(page.payload(), new_seed);
+        page.markDirty();
+    }
+    var i: u32 = 0;
+    while (i < cache_mod.min_capacity * 2) : (i += 1) _ = try allocateWithPattern(&pager, new_seed);
+    try pager.free(number);
+
+    try pager.rollback();
+    try testing.expect(!pager.hasChanges());
+    try testing.expectEqual(committed_count, pager.pageCount());
+    try testing.expectEqual(@as(u32, 0), pager.freePageCount());
+    try expectPagePattern(&pager, number, old_seed);
+
+    // The pager keeps working after a rollback.
+    const after = try allocateWithPattern(&pager, new_seed);
+    try pager.commit();
+    try expectPagePattern(&pager, after, new_seed);
+}
+
+test "rollback discards pages re-read from uncommitted log frames" {
+    // Regression: a dirty page evicted to the log and read back is clean in
+    // the cache but holds uncommitted bytes; rollback must drop it too.
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
+    defer pager.deinit();
+
+    const old_seed = 30;
+    const new_seed = 31;
+    const filler_seed = 32;
+    const number = try allocateWithPattern(&pager, old_seed);
+    try pager.commit();
+    {
+        var page = try pager.get(number);
+        defer page.release();
+        fillPattern(page.payload(), new_seed);
+        page.markDirty();
+    }
+    // Push the dirty page out of the cache into an uncommitted frame...
+    var i: u32 = 0;
+    while (i < cache_mod.min_capacity * 2) : (i += 1) _ = try allocateWithPattern(&pager, filler_seed);
+    try testing.expect(pager.cache.lookup(number) == null);
+    // ...and read it back: now cached, clean, uncommitted.
+    try expectPagePattern(&pager, number, new_seed);
+
+    try pager.rollback();
+    try expectPagePattern(&pager, number, old_seed);
+}
+
+test "commit, rollback and checkpoint refuse pinned pages or open transactions" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
+    defer pager.deinit();
+
+    var page = try pager.allocate(test_page_type);
+    try testing.expectError(error.PagePinned, pager.commit());
+    try testing.expectError(error.PagePinned, pager.rollback());
+    page.release();
+    try testing.expectError(error.TransactionActive, pager.checkpoint());
+    try pager.commit();
+    try pager.checkpoint();
+}
+
+test "automatic checkpoint keeps the log bounded" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    const threshold = 6;
+    var pager = try files.create(.{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity, .autocheckpoint_frames = threshold });
+    defer pager.deinit();
+
+    const commits = 20;
+    var numbers: [commits]PageNumber = undefined;
+    for (&numbers, 0..) |*number, i| {
+        number.* = try allocateWithPattern(&pager, i);
+        try pager.commit();
+        try testing.expect(pager.walFrames() < threshold);
+    }
+    try testing.expectEqual(@as(?Error, null), pager.last_checkpoint_error);
+    for (numbers, 0..) |number, i| try expectPagePattern(&pager, number, i);
+}
+
+test "a failed automatic checkpoint does not fail the commit" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(.{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity, .autocheckpoint_frames = 1 });
+    defer pager.deinit();
+
+    const seed = 3;
+    const number = try allocateWithPattern(&pager, seed);
+    files.db.faults.fail_writes_after = files.db.stats.writes;
+    try pager.commit();
+    try testing.expectEqual(@as(?Error, error.InputOutput), pager.last_checkpoint_error);
+    files.db.faults = .{};
+    try pager.checkpoint();
+    try testing.expectEqual(@as(?Error, null), pager.last_checkpoint_error);
+    try expectPagePattern(&pager, number, seed);
+}
+
+test "a commit that fails before its commit frame is rolled back" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
+    defer pager.deinit();
+
+    const old_seed = 1;
+    const number = try allocateWithPattern(&pager, old_seed);
+    try pager.commit();
+    const committed_count = pager.pageCount();
+
+    _ = try allocateWithPattern(&pager, old_seed + 1);
+    files.wal.faults.fail_writes_after = files.wal.stats.writes;
+    try testing.expectError(error.InputOutput, pager.commit());
+    files.wal.faults = .{};
+    try testing.expect(!pager.hasChanges());
+    try testing.expectEqual(committed_count, pager.pageCount());
+    try expectPagePattern(&pager, number, old_seed);
+}
+
 test "OsFile-backed pager persists across reopen" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
     const name = "pager.zite";
-    var number: PageNumber = undefined;
+    const wal_name = name ++ wal_mod.file_suffix;
     const seed = 7;
+    var number: PageNumber = undefined;
     {
-        var os_file = try vfs.OsFile.open(io, tmp.dir, name, .create_new);
-        defer os_file.close();
-        var pager = try Pager.create(testing.allocator, os_file.file(), .{});
+        var db = try vfs.OsFile.open(io, tmp.dir, name, .{ .mode = .create_new });
+        defer db.close();
+        var log = try vfs.OsFile.open(io, tmp.dir, wal_name, .{ .mode = .open_or_create, .lock = false });
+        defer log.close();
+        var pager = try Pager.create(testing.allocator, db.file(), log.file(), .{});
         defer pager.deinit();
-        var page = try pager.allocate(test_page_type);
-        fillPattern(page.payload(), seed);
-        number = page.number;
-        page.release();
-        try pager.flush();
+        number = try allocateWithPattern(&pager, seed);
+        try pager.commit();
     }
-    var os_file = try vfs.OsFile.open(io, tmp.dir, name, .open_existing);
-    defer os_file.close();
-    var pager = try Pager.open(testing.allocator, os_file.file(), .{});
+    var db = try vfs.OsFile.open(io, tmp.dir, name, .{ .mode = .open_existing });
+    defer db.close();
+    var log = try vfs.OsFile.open(io, tmp.dir, wal_name, .{ .mode = .open_or_create, .lock = false });
+    defer log.close();
+    var pager = try Pager.open(testing.allocator, db.file(), log.file(), .{});
     defer pager.deinit();
-    var page = try pager.get(number);
-    defer page.release();
-    try expectPattern(page.payload(), seed);
+    try expectPagePattern(&pager, number, seed);
 }
 
 test "freed pages are reused before the file grows" {
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
-    var pager = try Pager.create(testing.allocator, mem.file(), .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity });
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
     defer pager.deinit();
 
     var a = try pager.allocate(test_page_type);
@@ -405,9 +796,9 @@ test "freed pages are reused before the file grows" {
 }
 
 test "freeing a page twice is refused and keeps the freelist intact" {
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
-    var pager = try Pager.create(testing.allocator, mem.file(), .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity });
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
     defer pager.deinit();
 
     var a = try pager.allocate(test_page_type);
@@ -430,12 +821,11 @@ test "freeing a page twice is refused and keeps the freelist intact" {
 test "allocate refuses a corrupt freelist without changing the header" {
     const Damage = enum { link_past_end, chain_too_short };
     for ([_]Damage{ .link_past_end, .chain_too_short }) |damage| {
-        var mem = MemFile.init(testing.allocator);
-        defer mem.deinit();
-        const options: Options = .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity };
+        var files = TestFiles.init();
+        defer files.deinit();
         var head: PageNumber = undefined;
         {
-            var pager = try Pager.create(testing.allocator, mem.file(), options);
+            var pager = try files.create(small_options);
             defer pager.deinit();
             var pages: [2]PageNumber = undefined;
             for (&pages) |*number| {
@@ -447,21 +837,22 @@ test "allocate refuses a corrupt freelist without changing the header" {
             try pager.free(pages[0]);
             try pager.free(pages[1]);
             head = pages[1];
-            try pager.flush();
+            try pager.commit();
+            try pager.checkpoint();
         }
-        // Damage the head page's link and re-seal it, so only the freelist
-        // logic can notice.
+        // Damage the head page's link in the main file and re-seal it, so
+        // only the freelist logic can notice.
         const buffer = try testing.allocator.alloc(u8, small_page_size);
         defer testing.allocator.free(buffer);
-        try mem.file().readExactAt(buffer, @as(u64, head) * small_page_size);
+        try files.db.file().readExactAt(buffer, @as(u64, head) * small_page_size);
         format.FreelistPage.setNext(buffer, switch (damage) {
             .link_past_end => 1000,
             .chain_too_short => format.null_page,
         });
         format.seal(buffer);
-        try mem.file().writeAt(buffer, @as(u64, head) * small_page_size);
+        try files.db.file().writeAt(buffer, @as(u64, head) * small_page_size);
 
-        var pager = try Pager.open(testing.allocator, mem.file(), options);
+        var pager = try files.open(small_options);
         defer pager.deinit();
         const count_before = pager.freePageCount();
         try testing.expectError(error.CorruptFreelist, pager.allocate(test_page_type));
@@ -472,66 +863,85 @@ test "allocate refuses a corrupt freelist without changing the header" {
 }
 
 test "get rejects page 0 and pages past the end" {
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
-    var pager = try Pager.create(testing.allocator, mem.file(), .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity });
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
     defer pager.deinit();
     try testing.expectError(error.PageOutOfRange, pager.get(format.header_page_number));
     try testing.expectError(error.PageOutOfRange, pager.get(pager.pageCount()));
 }
 
 test "create and open validate their inputs" {
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
-    try testing.expectError(error.InvalidOptions, Pager.create(testing.allocator, mem.file(), .{ .page_size = small_page_size + 1 }));
-    try testing.expectError(error.InvalidOptions, Pager.create(testing.allocator, mem.file(), .{ .cache_pages = cache_mod.min_capacity - 1 }));
-    try testing.expectError(error.NotADatabase, Pager.open(testing.allocator, mem.file(), .{}));
+    var files = TestFiles.init();
+    defer files.deinit();
+    try testing.expectError(error.InvalidOptions, files.create(.{ .page_size = small_page_size + 1 }));
+    try testing.expectError(error.InvalidOptions, files.create(.{ .cache_pages = cache_mod.min_capacity - 1 }));
+    try testing.expectError(error.NotADatabase, files.open(.{}));
 
-    try mem.file().writeAt("this is not a database file, it is just some text.......................", 0);
-    try testing.expectError(error.FileNotEmpty, Pager.create(testing.allocator, mem.file(), .{}));
-    try testing.expectError(error.NotADatabase, Pager.open(testing.allocator, mem.file(), .{}));
+    try files.db.file().writeAt("this is not a database file, it is just some text.......................", 0);
+    try testing.expectError(error.FileNotEmpty, files.create(.{}));
+    try testing.expectError(error.NotADatabase, files.open(.{}));
 }
 
-test "open detects a damaged header page and a truncated file" {
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
+test "open detects a damaged header page the log cannot replace" {
+    var files = TestFiles.init();
+    defer files.deinit();
     {
-        var pager = try Pager.create(testing.allocator, mem.file(), .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity });
+        var pager = try files.create(small_options);
         defer pager.deinit();
-        var page = try pager.allocate(test_page_type);
-        page.release();
-        try pager.flush();
+        _ = try allocateWithPattern(&pager, 1);
+        try pager.commit();
+        try pager.checkpoint();
     }
-
     // Flip a byte past the probe region: decode succeeds, checksum fails.
     var original: [1]u8 = undefined;
     const damaged_offset = small_page_size - 1;
-    try mem.file().readExactAt(&original, damaged_offset);
-    try mem.file().writeAt(&.{original[0] ^ 1}, damaged_offset);
-    try testing.expectError(error.ChecksumMismatch, Pager.open(testing.allocator, mem.file(), .{ .cache_pages = cache_mod.min_capacity }));
-    try mem.file().writeAt(&original, damaged_offset);
+    try files.db.file().readExactAt(&original, damaged_offset);
+    try files.db.file().writeAt(&.{original[0] ^ 1}, damaged_offset);
+    try testing.expectError(error.ChecksumMismatch, files.open(small_options));
+    try files.db.file().writeAt(&original, damaged_offset);
 
-    try mem.file().setLength(small_page_size);
-    try testing.expectError(error.ShortRead, Pager.open(testing.allocator, mem.file(), .{ .cache_pages = cache_mod.min_capacity }));
+    // A main file shorter than the header claims, with an empty log.
+    try files.db.file().setLength(small_page_size);
+    var pager = try files.open(small_options);
+    defer pager.deinit();
+    try testing.expectError(error.ShortRead, pager.get(1));
+}
+
+test "a damaged main header is replaced by the log's copy" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    const seed = 4;
+    var number: PageNumber = undefined;
+    {
+        var pager = try files.create(.{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity, .autocheckpoint_frames = 0 });
+        defer pager.deinit();
+        number = try allocateWithPattern(&pager, seed);
+        try pager.commit();
+    }
+    // Wreck the main file's header entirely; the log has a newer one.
+    const junk: [small_page_size]u8 = @splat(0xab);
+    try files.db.file().writeAt(&junk, 0);
+    var pager = try files.open(small_options);
+    defer pager.deinit();
+    try expectPagePattern(&pager, number, seed);
 }
 
 test "reading a corrupted data page fails instead of returning garbage" {
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
-    var pager = try Pager.create(testing.allocator, mem.file(), .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity });
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
     defer pager.deinit();
-    var page = try pager.allocate(test_page_type);
-    const number = page.number;
-    page.release();
-    try pager.flush();
+    const number = try allocateWithPattern(&pager, 1);
+    try pager.commit();
+    try pager.checkpoint();
 
     // Drop the cached copy by filling the cache with other pages.
     var i: u32 = 0;
-    while (i < cache_mod.min_capacity) : (i += 1) {
-        var other = try pager.allocate(test_page_type);
-        other.release();
-    }
-    try mem.file().writeAt(&.{0xee}, @as(u64, number) * small_page_size + format.PageHeader.size);
+    while (i < cache_mod.min_capacity) : (i += 1) _ = try allocateWithPattern(&pager, 2);
+    try pager.commit();
+    try pager.checkpoint();
+    try files.db.file().writeAt(&.{0xee}, @as(u64, number) * small_page_size + format.PageHeader.size);
     try testing.expectError(error.ChecksumMismatch, pager.get(number));
 
     // A page written at the wrong offset is reported as misdirected.
@@ -539,33 +949,36 @@ test "reading a corrupted data page fails instead of returning garbage" {
     defer testing.allocator.free(buffer);
     format.initPage(buffer, test_page_type, number + 1);
     format.seal(buffer);
-    try mem.file().writeAt(buffer, @as(u64, number) * small_page_size);
+    try files.db.file().writeAt(buffer, @as(u64, number) * small_page_size);
     try testing.expectError(error.MisdirectedPage, pager.get(number));
 }
 
 test "I/O errors propagate and leave the pager usable" {
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
-    var pager = try Pager.create(testing.allocator, mem.file(), .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity });
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
     defer pager.deinit();
-    var page = try pager.allocate(test_page_type);
-    page.release();
 
-    mem.faults.fail_writes_after = mem.stats.writes;
-    try testing.expectError(error.InputOutput, pager.flush());
-    mem.faults = .{};
-    try pager.flush();
+    _ = try allocateWithPattern(&pager, 1);
+    files.wal.faults.fail_syncs_after = files.wal.stats.syncs;
+    // The commit frame is written, the sync fails: committed, durability
+    // unknown.
+    try testing.expectError(error.InputOutput, pager.commit());
+    files.wal.faults = .{};
+    try testing.expect(!pager.hasChanges());
 
-    mem.faults.fail_syncs_after = mem.stats.syncs;
-    try testing.expectError(error.InputOutput, pager.flush());
-    mem.faults = .{};
-    try pager.flush();
+    _ = try allocateWithPattern(&pager, 2);
+    try pager.commit();
+    files.db.faults.fail_syncs_after = files.db.stats.syncs;
+    try testing.expectError(error.InputOutput, pager.checkpoint());
+    files.db.faults = .{};
+    try pager.checkpoint();
 }
 
 test "pinning every frame reports CacheFull" {
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
-    var pager = try Pager.create(testing.allocator, mem.file(), .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity });
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
     defer pager.deinit();
 
     var pages: [cache_mod.min_capacity]Page = undefined;
@@ -574,36 +987,35 @@ test "pinning every frame reports CacheFull" {
     for (&pages) |*page| page.release();
 }
 
-/// Model-based test: random allocate/write/free/flush/reopen sequences
-/// against an in-memory model, with a tiny cache to force evictions.
+/// Model-based test: random allocate/write/free/commit/rollback/checkpoint/
+/// reopen sequences against an in-memory model, with a tiny cache to force
+/// evictions into the log.
 fn runModelTest(random: std.Random, operations: u32) !void {
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
-    const options: Options = .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity };
-    var pager = try Pager.create(testing.allocator, mem.file(), options);
+    var files = TestFiles.init();
+    defer files.deinit();
+    const autocheckpoint = 12;
+    const options: Options = .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity, .autocheckpoint_frames = autocheckpoint };
+    var pager = try files.create(options);
     var pager_open = true;
     defer if (pager_open) pager.deinit();
 
     // Live page number -> seed of the pattern it should hold.
     var model: std.AutoArrayHashMapUnmanaged(PageNumber, u64) = .empty;
     defer model.deinit(testing.allocator);
+    var committed: std.AutoArrayHashMapUnmanaged(PageNumber, u64) = .empty;
+    defer committed.deinit(testing.allocator);
 
-    const Operation = enum { allocate, rewrite, free, flush, reopen };
+    const Operation = enum { allocate, rewrite, free, commit, rollback, checkpoint, reopen };
     var step: u32 = 0;
     while (step < operations) : (step += 1) {
-        const operation = random.enumValue(Operation);
-        switch (operation) {
+        switch (random.enumValue(Operation)) {
             .allocate => {
-                var page = try pager.allocate(test_page_type);
-                defer page.release();
                 const seed = random.int(u64);
-                fillPattern(page.payload(), seed);
-                try model.put(testing.allocator, page.number, seed);
+                try model.put(testing.allocator, try allocateWithPattern(&pager, seed), seed);
             },
             .rewrite => if (model.count() > 0) {
                 const index = random.uintLessThan(usize, model.count());
-                const number = model.keys()[index];
-                var page = try pager.get(number);
+                var page = try pager.get(model.keys()[index]);
                 defer page.release();
                 try expectPattern(page.payload(), model.values()[index]);
                 const seed = random.int(u64);
@@ -616,13 +1028,30 @@ fn runModelTest(random: std.Random, operations: u32) !void {
                 try pager.free(model.keys()[index]);
                 model.swapRemoveAt(index);
             },
-            .flush => try pager.flush(),
+            .commit => {
+                try pager.commit();
+                committed.deinit(testing.allocator);
+                committed = try model.clone(testing.allocator);
+            },
+            .rollback => {
+                try pager.rollback();
+                model.deinit(testing.allocator);
+                model = try committed.clone(testing.allocator);
+            },
+            .checkpoint => {
+                try pager.commit();
+                committed.deinit(testing.allocator);
+                committed = try model.clone(testing.allocator);
+                try pager.checkpoint();
+            },
             .reopen => {
-                try pager.flush();
+                // Uncommitted work is lost on reopen.
                 pager.deinit();
                 pager_open = false;
-                pager = try Pager.open(testing.allocator, mem.file(), options);
+                pager = try files.open(options);
                 pager_open = true;
+                model.deinit(testing.allocator);
+                model = try committed.clone(testing.allocator);
             },
         }
         // Every page is either live or on the freelist.
@@ -630,108 +1059,14 @@ fn runModelTest(random: std.Random, operations: u32) !void {
     }
 
     var it = model.iterator();
-    while (it.next()) |entry| {
-        var page = try pager.get(entry.key_ptr.*);
-        defer page.release();
-        try expectPattern(page.payload(), entry.value_ptr.*);
-    }
+    while (it.next()) |entry| try expectPagePattern(&pager, entry.key_ptr.*, entry.value_ptr.*);
 }
 
-test "model test: random operations with evictions and reopens" {
+test "model test: random operations with evictions, rollbacks and reopens" {
     const seeds = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const operations_per_seed = 400;
     for (seeds) |seed| {
         var prng = std.Random.DefaultPrng.init(seed);
         try runModelTest(prng.random(), operations_per_seed);
-    }
-}
-
-test "crash after flush keeps every flushed page" {
-    const crash_seed = 99;
-    var mem = MemFile.init(testing.allocator);
-    defer mem.deinit();
-    const options: Options = .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity };
-    var numbers: std.ArrayList(PageNumber) = .empty;
-    defer numbers.deinit(testing.allocator);
-    {
-        var pager = try Pager.create(testing.allocator, mem.file(), options);
-        defer pager.deinit();
-        var i: u64 = 0;
-        const pages = cache_mod.min_capacity * 2;
-        while (i < pages) : (i += 1) {
-            var page = try pager.allocate(test_page_type);
-            defer page.release();
-            fillPattern(page.payload(), i);
-            try numbers.append(testing.allocator, page.number);
-        }
-        try pager.flush();
-    }
-    var prng = std.Random.DefaultPrng.init(crash_seed);
-    try mem.crash(.{ .tear = .{ .random = prng.random() } });
-
-    var pager = try Pager.open(testing.allocator, mem.file(), options);
-    defer pager.deinit();
-    for (numbers.items, 0..) |number, i| {
-        var page = try pager.get(number);
-        defer page.release();
-        try expectPattern(page.payload(), i);
-    }
-}
-
-test "torn writes during a failed flush are detected, never returned as data" {
-    // Without a WAL, a crash mid-flush may lose or tear pages. The guarantee
-    // checked here: every page read after the crash is either the old
-    // version, the new version, or an error. Never a mix.
-    const seeds = [_]u64{ 11, 12, 13, 14, 15, 16, 17, 18 };
-    const pages = 6;
-    const old_base = 1000;
-    const new_base = 2000;
-    const tear_sector_size = small_page_size / 4;
-    for (seeds) |seed| {
-        var mem = MemFile.init(testing.allocator);
-        defer mem.deinit();
-        // Large cache: no evictions, so nothing is written before flush.
-        const options: Options = .{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity * 2 };
-        var numbers: [pages]PageNumber = undefined;
-        {
-            var pager = try Pager.create(testing.allocator, mem.file(), options);
-            defer pager.deinit();
-            for (&numbers, 0..) |*number, i| {
-                var page = try pager.allocate(test_page_type);
-                defer page.release();
-                fillPattern(page.payload(), old_base + i);
-                number.* = page.number;
-            }
-            try pager.flush();
-
-            for (numbers, 0..) |number, i| {
-                var page = try pager.get(number);
-                defer page.release();
-                fillPattern(page.payload(), new_base + i);
-                page.markDirty();
-            }
-            mem.faults.fail_syncs_after = mem.stats.syncs;
-            try testing.expectError(error.InputOutput, pager.flush());
-            mem.faults = .{};
-        }
-        // Sectors smaller than a page, so a single page can be torn.
-        var prng = std.Random.DefaultPrng.init(seed);
-        try mem.crash(.{ .tear = .{ .random = prng.random(), .sector_size = tear_sector_size } });
-
-        var pager = Pager.open(testing.allocator, mem.file(), options) catch |err| {
-            try testing.expectEqual(error.ChecksumMismatch, err);
-            continue;
-        };
-        defer pager.deinit();
-        for (numbers, 0..) |number, i| {
-            var page = pager.get(number) catch |err| {
-                try testing.expectEqual(error.ChecksumMismatch, err);
-                continue;
-            };
-            defer page.release();
-            const is_old = try matchesPattern(page.payload(), old_base + i);
-            const is_new = try matchesPattern(page.payload(), new_base + i);
-            try testing.expect(is_old or is_new);
-        }
     }
 }

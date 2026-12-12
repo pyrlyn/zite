@@ -1,7 +1,9 @@
-# Storage format, file layer and pager
+# Storage format, file layer, pager and WAL
 
-Status: M1, first step (`m1/pager`). The WAL, storage API and B+tree build
-on this in later M1 PRs.
+Status: M1. `m1/pager` (merged) added the file layer, page format, cache and
+pager; `m1/wal` adds the write-ahead log, atomic commits, rollback,
+checkpoints and crash recovery. The storage API and B+tree build on this in
+later M1 PRs.
 
 ## How it works
 
@@ -39,7 +41,7 @@ Every page starts with a 24-byte page header:
 | 6 | 2 | reserved, 0 |
 | 8 | 4 | page number |
 | 12 | 4 | reserved, 0 |
-| 16 | 8 | LSN of the last change (0 until the WAL lands) |
+| 16 | 8 | LSN, reserved for MVCC; always 0 for now |
 
 Page types: `0` unused (a zeroed page; never valid), `1` header, `2`
 freelist, `16` and above reserved for storage engines.
@@ -55,7 +57,7 @@ Page 0 is the header page. Its payload starts with the database header:
 | 28 | 4 | freelist head (0 = empty) |
 | 32 | 4 | freelist length |
 | 36 | 4 | reserved, 0 |
-| 40 | 8 | change counter, bumped on every flush that changes the header |
+| 40 | 8 | change counter, bumped on every commit |
 
 A freelist page stores the number of the next free page in the first 4
 bytes of its payload. The freelist is a singly linked chain from the header.
@@ -78,32 +80,124 @@ flag and a referenced bit. Eviction uses the clock algorithm and never
 touches pinned frames; if every frame is pinned, the caller gets
 `error.CacheFull`. The cache does no I/O itself.
 
+### Write-ahead log (`src/pager/wal.zig`)
+
+Every change reaches the main file through a log file next to it (by
+convention `<database>-wal`). The log is a header followed by frames; each
+frame is a 24-byte frame header plus one full page.
+
+WAL header (32 bytes):
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | magic `"ZiteWAL\x01"` |
+| 8 | 4 | WAL format version (currently 1) |
+| 12 | 4 | page size |
+| 16 | 8 | salt, changed on every reset |
+| 24 | 4 | reserved, 0 |
+| 28 | 4 | CRC-32C of bytes [0, 28) |
+
+Frame header (24 bytes, then the page):
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | page number |
+| 4 | 4 | page count after commit; 0 if not a commit frame |
+| 8 | 8 | salt (must equal the WAL header's) |
+| 16 | 4 | reserved, 0 |
+| 20 | 4 | chained checksum |
+
+The chained checksum of a frame is CRC-32C over the previous frame's
+checksum (the header's for the first frame), the first 20 bytes of the frame
+header, and the page. A transaction's last frame is a **commit frame**: it
+holds the new header page (page 0) and the database page count.
+
+**Recovery** (on `open`) walks frames from the start and stops at the first
+frame whose salt or chained checksum does not match: a torn frame, a frame
+from before the last reset, or the end of the file. Every transaction up to
+the last valid commit frame is kept; anything after it is dropped. A log
+with a missing or damaged header, or a header for another page size, means
+the main file is authoritative: the log is reset.
+
+An in-memory **index** maps each page to its committed frames in order, so
+lookups can be bounded by a snapshot (`findCommitted(page, snapshot)`), which
+the transaction manager will use for snapshot readers.
+
+**Checkpoint** copies the latest committed frame of each page into the main
+file, then empties the log:
+
+1. sync the log (so the copy can be redone if it is torn);
+2. write the pages into the main file;
+3. sync the main file;
+4. truncate the log, write a header with a new salt, sync it.
+
+A crash at any step leaves either the old log (replayed again; copying is
+idempotent) or an empty log over a fully synced main file. The new salt
+rejects any old frame that a file system might resurrect after the
+truncation.
+
 ### Pager (`src/pager/pager.zig`)
 
-- `Pager.create(allocator, file, options)` writes and syncs a new header in
-  an empty file. `Pager.open` reads the first bytes to learn the page size,
-  then verifies the whole header page and checks the file is long enough.
-- `get(n)` returns a pinned `Page`; pages read from disk are verified
-  (checksum, page number). `allocate(type)` reuses the freelist before
-  growing the file and returns a zeroed, dirty page. `free(n)` pushes a page
-  onto the freelist (it must not be pinned, and freeing a page that is
-  already free fails with `error.PageAlreadyFree`). `allocate` checks the
-  freelist link before using it and fails with `error.CorruptFreelist` if it
-  points outside the file or the chain length disagrees with the header.
-- `flush()` writes every dirty page, then the header page, then syncs.
+- `Pager.create(allocator, file, wal_file, options)` resets the log first
+  (a log left over from an older database must never be replayed onto the
+  new one), then writes and syncs the header page into the empty main file.
+- `Pager.open(allocator, file, wal_file, options)` learns the page size from
+  the main file (or from the log, if the main header was torn during a
+  checkpoint), recovers the log, and reads the newest header page: from the
+  log if it has one, otherwise from the main file.
+- `get(n)` returns a pinned `Page`, read from the log if the page has a
+  frame there, otherwise from the main file, and always verified (checksum,
+  page number). `allocate(type)` reuses the freelist before growing the file
+  and returns a zeroed, dirty page. `free(n)` pushes a page onto the
+  freelist (it must not be pinned, and freeing a page that is already free
+  fails with `error.PageAlreadyFree`). `allocate` checks the freelist link
+  before using it and fails with `error.CorruptFreelist` if it points
+  outside the file or the chain length disagrees with the header.
+- A dirty page evicted from the cache before commit is appended to the log
+  as an uncommitted frame; later reads in the same transaction find it there.
+- `commit()` appends every remaining dirty page, then the header page as the
+  commit frame, then syncs the log if `synchronous` is `full`. If an error
+  happens before the commit frame is written, the transaction is rolled
+  back. If only the final sync fails, the transaction is committed in memory
+  but its durability is unknown; reopen to learn what survived.
+- `rollback()` drops the open transaction: uncommitted frames are forgotten
+  (the next frame overwrites them) and the whole cache is cleared, because a
+  page read back from an uncommitted frame looks clean.
+- `checkpoint()` runs the checkpoint above. After a commit, it runs
+  automatically once the log holds `autocheckpoint_frames` frames. A failed
+  automatic checkpoint does not fail the commit; it is reported in
+  `last_checkpoint_error` and retried after the next commit.
+- `commit`, `rollback` and `checkpoint` need every page released
+  (`error.PagePinned`); `checkpoint` also needs no open changes
+  (`error.TransactionActive`).
 - Page handles expose `payload()` (the bytes after the page header, which
   storage engines own), `markDirty()` and `release()`.
 
-Defaults: page size 4096, cache 1024 pages (4 MiB). Both are `Options`
-fields.
+### Durability levels
+
+| `Options.synchronous` | Log synced | A power loss can |
+| --- | --- | --- |
+| `full` (default) | on every commit | lose nothing that `commit` returned |
+| `normal` | before each checkpoint | lose commits since the last checkpoint, never corrupt |
+| `off` | never | lose commits and corrupt the database |
+
+These mirror SQLite's `synchronous` in WAL mode, so benchmarks can compare
+like with like.
+
+Defaults: page size 4096, cache 1024 pages (4 MiB), `synchronous = full`,
+automatic checkpoint at 1000 frames. All are `Options` fields.
 
 ## How to enable or disable it
 
 The pager is part of the core and always built. Callers choose:
 
-- the file: `vfs.OsFile` for real databases, `vfs.MemFile` for tests or
+- the files: `vfs.OsFile` for real databases (the main file locked, the log
+  opened with `.open_or_create` and no lock), `vfs.MemFile` for tests or
   temporary in-memory databases;
-- `Options.page_size` (new databases only) and `Options.cache_pages`.
+- `Options.page_size` (new databases only) and `Options.cache_pages`;
+- `Options.synchronous` (`full`, `normal`, `off`);
+- `Options.autocheckpoint_frames` (0 disables automatic checkpoints; call
+  `checkpoint()` yourself).
 
 ## How to test it
 
@@ -120,17 +214,31 @@ What the tests cover:
 | Fuzz | header decode and page verify never crash on arbitrary bytes; header encode/decode round-trips for arbitrary valid headers |
 | File layer | `MemFile` durability model, torn writes are all-or-nothing per sector, fault injection; `OsFile` round-trip and lock conflict |
 | Cache | empty frames first, pinned frames never evicted, `CacheFull`, clock second chance |
-| Pager | create/open/reopen on `MemFile` and on a real file, freelist reuse, double free, corrupt freelist, range checks, header damage and truncation, corrupted and misdirected data pages, I/O errors leave the pager usable, model test with 8 seeds × 400 random operations and a minimal cache to force evictions |
-| Crash | crash after flush keeps every page; a failed flush followed by a torn crash yields only old pages, new pages or `ChecksumMismatch`, never mixed data |
+| WAL | header round-trip and damage, pending vs committed visibility, snapshot lookups, rollback overwrite, recovery drops the uncommitted tail, stops at a torn frame, rejects frames from before a reset, resets on a damaged or foreign header |
+| Fuzz (WAL) | recovery never crashes on a log with arbitrary bytes written anywhere |
+| Pager | create/commit/reopen on `MemFile` and on a real file, commits stay in the log until checkpoint, uncommitted changes vanish on reopen, rollback (including evicted pages and pages re-read from uncommitted frames), pinned-page and open-transaction checks, automatic checkpoints, failed automatic checkpoint, failed commit rolls back, freelist reuse, double free, corrupt freelist, range checks, header damage, a torn main header replaced from the log, corrupted and misdirected pages, I/O errors leave the pager usable, model test with 8 seeds × 400 random operations including commit, rollback, checkpoint and reopen |
+| Crash (`recovery_test.zig`) | 150 scenarios each for `full` and `normal`: random transactions, a fault armed at a random point that fires during a commit, an eviction or a checkpoint, then a power loss that tears unsynced writes of both files at quarter-page granularity. Recovery must open, return exactly an allowed committed state (never a mix), and accept new transactions |
+
+The crash suite was checked by planting bugs one at a time; each of these
+makes it fail: no log sync on a `full` commit, no log sync before the
+checkpoint copy, no main-file sync before the log reset, recovery ignoring
+the chained checksum, recovery keeping an uncommitted tail, a reset keeping
+the old salt (caught by the WAL unit tests), and rollback keeping pages
+re-read from uncommitted frames (caught by its regression test).
 
 ## Limitations
 
-- **Flush is durable but not atomic.** A crash during `flush`, or a dirty
-  page evicted before `flush`, can leave some pages old and some new, or a
-  torn header page that makes `open` fail. Damage is always detected, never
-  returned as data. The WAL (next M1 PR) fixes this: commits become atomic
-  and the main file is only written at checkpoint.
-- Single-threaded: the transaction manager will serialize access.
+- Single-threaded. Snapshot lookups exist in the log index, but concurrent
+  readers arrive with the transaction manager (M2).
+- `synchronous = off` gives no crash guarantees and is not crash-tested.
+- Checkpoints are always full and run in the writer's thread; there are no
+  passive or incremental checkpoints yet.
+- Resetting the log truncates and syncs it every time. Reusing the file
+  without truncation (as SQLite does) is a later performance pass.
+- The log index lives in memory and is rebuilt by scanning the log on open;
+  very large logs make open slower. Automatic checkpoints keep logs small.
+- A transaction larger than the cache spills uncommitted frames into the
+  log, so huge transactions grow the log until they commit.
 - One opener per file (exclusive lock); no shared or read-only opening yet.
 - The freelist uses one page per free page and never shrinks the file.
 - The fuzz targets have no committed corpus yet; the fuzzer starts from
@@ -138,5 +246,6 @@ What the tests cover:
 - `mise run fuzz` builds in ReleaseSafe: on x86-64, Debug builds use Zig's
   self-hosted backend, which produces no coverage data for the fuzzer
   (CI failed with "pcs_len was zero" before this was fixed).
-- The file size is not synced at the directory level after creation
-  (`fsync` of the parent directory); this lands with the WAL.
+- New files are not made durable at the directory level (`fsync` of the
+  parent directory): Zig 0.17's `std.Io.Dir` has no sync call. A power loss
+  right after creating a database can lose the new file's directory entry.

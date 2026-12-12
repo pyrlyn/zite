@@ -48,8 +48,8 @@ Split into PRs:
 
 | PR | Scope | Status |
 | --- | --- | --- |
-| `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ◐ in review |
-| `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ☐ |
+| `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ☑ merged (#2) |
+| `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ◐ in review |
 | `m1/storage-api` | `src/storage/api.zig` engine vtable | ☐ |
 | `m1/btree` | `storage-rel` B+tree: insert, delete, seek, range scan, property tests | ☐ |
 | `m1/coverage` | Coverage job in CI | ☐ |

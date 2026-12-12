@@ -107,23 +107,34 @@ pub const OsFile = struct {
         create_new,
         /// Open an existing file; fail with `error.FileNotFound` if missing.
         open_existing,
+        /// Open the file, creating it empty if it does not exist. Used for
+        /// side files such as the WAL.
+        open_or_create,
+    };
+
+    pub const OpenOptions = struct {
+        mode: OpenMode,
+        /// Take an exclusive, non-blocking advisory lock. The main database
+        /// file is locked; side files rely on that lock.
+        lock: bool = true,
     };
 
     pub const OpenError = Error || error{ DatabaseLocked, FileNotFound, PathAlreadyExists, IsDir };
 
-    pub fn open(io: Io, dir: Io.Dir, sub_path: []const u8, mode: OpenMode) OpenError!OsFile {
-        const handle = switch (mode) {
-            .create_new => dir.createFile(io, sub_path, .{
+    pub fn open(io: Io, dir: Io.Dir, sub_path: []const u8, options: OpenOptions) OpenError!OsFile {
+        const lock: Io.File.Lock = if (options.lock) .exclusive else .none;
+        const handle = switch (options.mode) {
+            .create_new, .open_or_create => dir.createFile(io, sub_path, .{
                 .read = true,
                 .truncate = false,
-                .exclusive = true,
-                .lock = .exclusive,
+                .exclusive = options.mode == .create_new,
+                .lock = lock,
                 .lock_nonblocking = true,
             }),
             .open_existing => dir.openFile(io, sub_path, .{
                 .mode = .read_write,
                 .allow_directory = false,
-                .lock = .exclusive,
+                .lock = lock,
                 .lock_nonblocking = true,
             }),
         } catch |err| return switch (@as(anyerror, err)) {
@@ -469,7 +480,7 @@ test "OsFile round-trips data and refuses a second opener" {
     const io = testing.io;
     const name = "test.zite";
 
-    var first = try OsFile.open(io, tmp.dir, name, .create_new);
+    var first = try OsFile.open(io, tmp.dir, name, .{ .mode = .create_new });
     defer first.close();
     const f = first.file();
     try f.writeAt("hello", 0);
@@ -480,7 +491,16 @@ test "OsFile round-trips data and refuses a second opener" {
     try f.readExactAt(&buffer, 0);
     try testing.expectEqualStrings("hello", &buffer);
 
-    try testing.expectError(error.PathAlreadyExists, OsFile.open(io, tmp.dir, name, .create_new));
-    try testing.expectError(error.DatabaseLocked, OsFile.open(io, tmp.dir, name, .open_existing));
-    try testing.expectError(error.FileNotFound, OsFile.open(io, tmp.dir, "missing.zite", .open_existing));
+    try testing.expectError(error.PathAlreadyExists, OsFile.open(io, tmp.dir, name, .{ .mode = .create_new }));
+    try testing.expectError(error.DatabaseLocked, OsFile.open(io, tmp.dir, name, .{ .mode = .open_existing }));
+    try testing.expectError(error.FileNotFound, OsFile.open(io, tmp.dir, "missing.zite", .{ .mode = .open_existing }));
+
+    // open_or_create without a lock: creates once, then reopens the same file.
+    const side = "test.zite-wal";
+    var created = try OsFile.open(io, tmp.dir, side, .{ .mode = .open_or_create, .lock = false });
+    try created.file().writeAt("w", 0);
+    created.close();
+    var reopened = try OsFile.open(io, tmp.dir, side, .{ .mode = .open_or_create, .lock = false });
+    defer reopened.close();
+    try testing.expectEqual(@as(u64, 1), try reopened.file().length());
 }
