@@ -49,8 +49,8 @@ Split into PRs:
 | PR | Scope | Status |
 | --- | --- | --- |
 | `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ☑ merged (#2) |
-| `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ◐ in review |
-| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints. Open: ZID overflow pages, page merge on delete, faster page checksums | ◐ in review |
+| `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ☑ merged (#4) |
+| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints. Open: ZID overflow pages, page merge on delete, faster page checksums | ☑ merged (#5); edge-case conformance tests ◐ in review (#6) |
 | `m1/btree` | `storage-rel` B+tree: insert, delete, seek, range scan, property tests | ☐ |
 | `m1/coverage` | Coverage job in CI | ☐ |
 
@@ -420,7 +420,7 @@ before M3 freezes the storage API.
 | Nested transactions | Not in the plan yet. Proposed as savepoints (child dirty-page overlays) that also back SQL `SAVEPOINT`. | M2 |
 | Named databases | Partly: one file holds many tables and indexes through the catalog. A catalog tree of named B+trees is proposed for option B. | M1 (`m1/btree`) – M2 (catalog) |
 | dupsort | Not planned as such. Proposed through composite keys in storage-rel (needed for non-unique secondary indexes). | M1–M2 |
-| Cursors | Planned in the storage API (scan, seek, range bounds). The full cursor contract (prev, last, behaviour after writes) is to be written down in `m1/storage-api`. | M1 |
+| Cursors | Part of the storage interface (`src/storage/api.zig`): first, last, seek (≥), next, prev and half-open ranges. `src/storage/conformance_test.zig` checks them on both engines, including byte order, seek edges, and position after inserts and deletes in the same transaction. After a call returns null the position is unspecified. | M1 |
 | Environment and map size limits | No map size in the page-cache design. Zite's own limits (page count, key and value size, cache size) are listed under *Limits and resource settings*. | M1–M3 |
 | Hot backup (`mdb_env_copy`) | Not in the plan yet. Proposed as an online copy from a reader snapshot (see *Backup*). | M2 (primitive), M4 (API) |
 
