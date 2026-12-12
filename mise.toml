@@ -15,6 +15,19 @@ run = "zig build"
 description = "Run all Zig unit tests"
 run = "zig build test --summary all"
 
+[tasks."test:zid"]
+description = "Run all unit tests with the LMDB Engine compiled out (ZID Engine only)"
+run = "zig build test -Dlmdb=false --summary all"
+
+[tasks."bench:build"]
+description = "Build the storage engine benchmark (ReleaseFast) into zig-out/bin"
+run = "zig build bench"
+
+[tasks."bench:storage"]
+description = "Run the LMDB vs ZID storage benchmark; writes bench/results/storage.{json,md}"
+depends = ["bench:build"]
+run = "python3 bench/run_storage_bench.py"
+
 [tasks.fuzz]
 description = "Run Zig's integrated fuzzer over every fuzz test for a bounded number of runs"
 # ReleaseSafe forces the LLVM backend. Debug builds on x86-64 use Zig's

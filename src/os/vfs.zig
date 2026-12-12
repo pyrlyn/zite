@@ -13,6 +13,7 @@
 //! runs the production code paths unchanged.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 /// Errors any `File` operation can return. Implementation-specific errors
@@ -180,6 +181,13 @@ pub const OsFile = struct {
 
     fn sync(ptr: *anyopaque) Error!void {
         const self = fromPtr(ptr);
+        // On Apple platforms fsync only hands data to the drive, which may
+        // keep it in a volatile cache; F_FULLFSYNC asks the drive to write
+        // it to stable storage. Fall back to fsync where the file system
+        // does not support it.
+        if (comptime builtin.os.tag.isDarwin()) {
+            if (std.c.fcntl(self.handle.handle, std.c.F.FULLFSYNC) == 0) return;
+        }
         self.handle.sync(self.io) catch |err| return mapIoError(err);
     }
 

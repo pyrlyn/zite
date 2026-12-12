@@ -170,6 +170,8 @@ pub const Wal = struct {
     /// holds no commit.
     committed_page_count: ?PageNumber = null,
     frame_header_buffer: [FrameHeader.size]u8 = undefined,
+    /// Header plus page, so append writes a frame with one call.
+    frame_buffer: ?[]u8 = null,
 
     /// Truncates `file` and starts an empty log with `salt`. Syncs unless
     /// `sync` is false.
@@ -207,7 +209,15 @@ pub const Wal = struct {
         return self;
     }
 
+    fn frameBuffer(self: *Wal) Error![]u8 {
+        if (self.frame_buffer) |buffer| return buffer;
+        const buffer = try self.allocator.alloc(u8, @intCast(self.frameSize()));
+        self.frame_buffer = buffer;
+        return buffer;
+    }
+
     pub fn deinit(self: *Wal) void {
+        if (self.frame_buffer) |buffer| self.allocator.free(buffer);
         self.clearIndex();
         self.index.deinit(self.allocator);
         self.pending.deinit(self.allocator);
@@ -271,9 +281,11 @@ pub const Wal = struct {
         header.checksum = chainChecksum(self.chain, &self.frame_header_buffer, page);
         std.mem.writeInt(u32, self.frame_header_buffer[FrameHeader.checksum_offset..][0..4], header.checksum, .little);
 
-        const offset = self.frameOffset(frame);
-        try self.file.writeAt(&self.frame_header_buffer, offset);
-        try self.file.writeAt(page, offset + FrameHeader.size);
+        // One write per frame: header and page go out together.
+        const frame_bytes = try self.frameBuffer();
+        @memcpy(frame_bytes[0..FrameHeader.size], &self.frame_header_buffer);
+        @memcpy(frame_bytes[FrameHeader.size..], page);
+        try self.file.writeAt(frame_bytes, self.frameOffset(frame));
 
         try self.pending.put(self.allocator, page_number, frame);
         self.frame_count = frame + 1;

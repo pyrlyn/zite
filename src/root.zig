@@ -21,6 +21,10 @@ pub const pager = struct {
     pub const Error = @import("pager/pager.zig").Error;
 };
 
+/// Storage layer: one key-value interface over the LMDB Engine and the
+/// ZID Engine. See docs/storage.md.
+pub const storage = @import("storage/api.zig");
+
 /// Version string of the Zite library, taken from build.zig.zon.
 pub const version_string: []const u8 = build_options.version;
 
@@ -37,6 +41,7 @@ test "version string round-trips through the semantic version" {
 test {
     std.testing.refAllDecls(@This());
     _ = vfs;
+    _ = storage;
     _ = pager.format;
     _ = pager.cache;
     _ = pager.wal;
