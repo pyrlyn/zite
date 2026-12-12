@@ -35,6 +35,11 @@ workflows: ci: #Workflow & {
 			steps: list.Concat([_setupSteps, [
 				{name: "Build", run: "mise run build"},
 				{name: "Unit tests", run: "mise run test"},
+				{
+					name: "Fuzz (bounded)"
+					if:   "runner.os == 'Linux'"
+					run:  "mise run fuzz"
+				},
 			]])
 		}
 	}

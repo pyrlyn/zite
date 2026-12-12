@@ -56,8 +56,8 @@ Non-goals (for v0.x):
 | Path | Contents | Milestone |
 | --- | --- | --- |
 | `src/root.zig` | Library root and public re-exports | M0 |
-| `src/os/` | File I/O, locking, fsync, memory mapping wrappers | M1 |
-| `src/pager/` | Page format, pager, buffer cache, WAL, checkpoint, recovery | M1 |
+| `src/os/` | Virtual file layer: real files with locking, in-memory files with crash and fault simulation (done) | M1 |
+| `src/pager/` | Page format, pager, buffer cache (done); WAL, checkpoint, recovery | M1 |
 | `src/storage/api.zig` | Storage engine interface (vtable) | M1 |
 | `src/storage/rel/` | B+tree row store (`storage-rel`) | M1 |
 | `src/core/types/` | Type system core and built-in types | M2, M9 |
@@ -80,7 +80,8 @@ Non-goals (for v0.x):
 ### Pager, page format and WAL
 
 - Fixed-size pages; the page size is chosen at database creation and stored
-  in the file header (default 4 KiB, power of two, range to be decided in M1).
+  in the file header (default 4 KiB, power of two from 512 B to 64 KiB).
+  The exact layout is in [storage-format.md](storage-format.md).
 - Every page carries a header with its type, a checksum and the LSN of the
   last change, so torn pages are detected on read.
 - Writes go to an append-only WAL file next to the database. A commit is a

@@ -22,7 +22,7 @@ The architecture these milestones build is described in
 
 Status legend: ☐ not started · ◐ in progress · ☑ done.
 
-### M0 — Scaffold ◐
+### M0 — Scaffold ☑
 
 Repository, mise toolchain (Zig, Python, CUE), CI generated from CUE
 (`mise run ci:gen`), a library that builds and runs one unit test, README,
@@ -31,7 +31,7 @@ CONTRIBUTING and license.
 
 Exit criteria: CI green on Linux and macOS; `mise run ci` passes locally.
 
-### M1 — Pager, WAL, storage API, storage-rel ☐
+### M1 — Pager, WAL, storage API, storage-rel ◐
 
 - File header and page format (page types, checksums, LSNs).
 - OS layer: file I/O, locking, fsync semantics per platform.
@@ -44,8 +44,20 @@ Exit criteria: CI green on Linux and macOS; `mise run ci` passes locally.
   pages, simulated power loss through a fault-injecting file layer).
 - Coverage job in CI.
 
-Likely split: `m1/pager`, `m1/wal`, `m1/storage-api`, `m1/btree`,
-`m1/crash-tests`.
+Split into PRs:
+
+| PR | Scope | Status |
+| --- | --- | --- |
+| `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ◐ in review |
+| `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ☐ |
+| `m1/storage-api` | `src/storage/api.zig` engine vtable | ☐ |
+| `m1/btree` | `storage-rel` B+tree: insert, delete, seek, range scan, property tests | ☐ |
+| `m1/coverage` | Coverage job in CI | ☐ |
+
+Format decisions taken in `m1/pager` (open questions 3 and 4, revisable
+until v1.0): no on-disk compatibility promise, the header's format version
+must match exactly; default page size 4 KiB, any power of two from 512 B
+to 64 KiB at creation.
 
 ### M2 — Types, SQL, planner, executor ☐
 
@@ -144,10 +156,10 @@ Resolved questions move to *Decisions* below.
 2. **Supported platforms** [M1]. CI covers Linux and macOS. Is Windows a
    v0.1 target? It affects the OS layer and fsync/locking semantics. Are
    32-bit and big-endian targets in scope?
-3. **File format stability** [M1]. Proposed: no on-disk compatibility
+3. **File format stability** [M1]. Adopted provisionally in `m1/pager`: no on-disk compatibility
    promise before v1.0; a format version in the header that refuses
    unknown versions.
-4. **Default page size** [M1]. Proposed 4 KiB, configurable at creation.
+4. **Default page size** [M1]. Adopted provisionally in `m1/pager`: 4 KiB, configurable at creation.
 5. **SQL dialect baseline** [M2]. Which PostgreSQL version's semantics do we
    follow where they differ (e.g. integer division, NULL ordering, string
    comparison and collation)? Is collation support (ICU) in scope, given it

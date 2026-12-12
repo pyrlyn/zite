@@ -22,7 +22,7 @@ Runs on every pull request and on pushes to `main`.
 | Job | Runner | Steps |
 | --- | --- | --- |
 | Lint | Ubuntu 24.04 | `mise run fmt:check` (Zig and CUE formatting), `mise run ci:check` (workflow drift) |
-| Build and test | Ubuntu 24.04, macOS 15 | `mise run build`, `mise run test` |
+| Build and test | Ubuntu 24.04, macOS 15 | `mise run build`, `mise run test`; on Linux also `mise run fuzz` (bounded fuzzing) |
 
 Every job installs the toolchain through `jdx/mise-action`, so CI uses exactly
 the versions pinned in `mise.toml`.
