@@ -35,6 +35,8 @@ workflows: ci: #Workflow & {
 			steps: list.Concat([_setupSteps, [
 				{name: "Build", run: "mise run build"},
 				{name: "Unit tests", run: "mise run test"},
+				{name: "Unit tests, ZID Engine only (-Dlmdb=false)", run: "mise run test:zid"},
+				{name: "Build the storage benchmark", run: "mise run bench:build"},
 				{
 					name: "Fuzz (bounded)"
 					if:   "runner.os == 'Linux'"

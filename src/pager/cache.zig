@@ -35,6 +35,10 @@ pub const PageCache = struct {
     buffer: []u8,
     map: std.AutoHashMapUnmanaged(PageNumber, FrameIndex) = .empty,
     clock_hand: FrameIndex = 0,
+    /// Map removals since the last rehash. Removals leave tombstones that
+    /// lengthen every probe; without a rehash an eviction-heavy workload
+    /// degrades lookups towards a scan of the whole table.
+    removals: u32 = 0,
 
     pub const Error = error{
         /// Every frame is pinned; release pages or enlarge the cache.
@@ -126,7 +130,7 @@ pub const PageCache = struct {
         const frame = &self.frames[index];
         std.debug.assert(frame.pin_count == 0);
         std.debug.assert(!frame.dirty);
-        if (frame.in_use) _ = self.map.remove(frame.page_number);
+        if (frame.in_use) self.removeMapping(frame.page_number);
         frame.* = .{
             .page_number = page_number,
             .pin_count = 1,
@@ -141,8 +145,19 @@ pub const PageCache = struct {
     pub fn discard(self: *PageCache, index: FrameIndex) void {
         const frame = &self.frames[index];
         std.debug.assert(frame.pin_count == 0);
-        if (frame.in_use) _ = self.map.remove(frame.page_number);
+        if (frame.in_use) self.removeMapping(frame.page_number);
         frame.* = .{};
+    }
+
+    fn removeMapping(self: *PageCache, page_number: PageNumber) void {
+        _ = self.map.remove(page_number);
+        self.removals += 1;
+        // Rehashing costs O(capacity), so doing it once per capacity
+        // removals keeps eviction O(1) amortized.
+        if (self.removals >= self.capacity()) {
+            self.map.rehash(@as(std.hash_map.AutoContext(PageNumber), .{}));
+            self.removals = 0;
+        }
     }
 
     pub fn pinnedCount(self: *const PageCache) u32 {
@@ -156,6 +171,20 @@ pub const PageCache = struct {
 
 const testing = std.testing;
 const test_page_size = format.min_page_size;
+
+test "lookups stay correct across many evictions and rehashes" {
+    var cache = try PageCache.init(testing.allocator, test_page_size, min_capacity);
+    defer cache.deinit();
+    const rounds = min_capacity * 64;
+    var page: PageNumber = 1;
+    while (page <= rounds) : (page += 1) {
+        const index = try cache.victim();
+        cache.install(index, page);
+        cache.unpin(index);
+        try testing.expectEqual(index, cache.lookup(page).?);
+    }
+    try testing.expectEqual(null, cache.lookup(1));
+}
 
 test "cache fills empty frames before evicting" {
     var cache = try PageCache.init(testing.allocator, test_page_size, min_capacity);

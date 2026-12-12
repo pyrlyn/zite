@@ -15,8 +15,8 @@ It aims to be an alternative to SQLite with:
 
 > **Status: M1 in progress.** The file layer, page format, page cache,
 > pager, write-ahead log (atomic commits, rollback, checkpoints, crash
-> recovery) and the storage API exist; the B+tree store is next. There is no
-> SQL yet. See [docs/plan.md](docs/plan.md) for the milestones.
+> recovery) and the storage layer (LMDB Engine and ZID Engine behind one
+> key-value interface) exist. There is no SQL yet. See [docs/plan.md](docs/plan.md) for the milestones.
 
 ## Quick start
 
@@ -39,7 +39,7 @@ is on your `PATH`.
 | [docs/architecture.md](docs/architecture.md) | Components, layering and key design choices |
 | [docs/plan.md](docs/plan.md) | Milestones, open design questions, risks |
 | [docs/storage-format.md](docs/storage-format.md) | File layer, page format, page cache, pager and WAL |
-| [docs/storage-api.md](docs/storage-api.md) | Storage API: transactions, collections, cursor contract, conformance suite |
+| [docs/storage.md](docs/storage.md) | Storage layer: key-value interface, LMDB Engine, ZID Engine, benchmarks |
 | [docs/toolchain.md](docs/toolchain.md) | Every pinned tool and dependency, and why |
 | [docs/ci.md](docs/ci.md) | How CI is generated from CUE and how to change it |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Branch, PR, testing and documentation rules |

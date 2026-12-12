@@ -47,6 +47,9 @@ const Crc = format.Crc;
 /// Index of a frame in the log, counted from 0.
 pub const FrameNumber = u32;
 
+/// Frames the log buffers before writing them out with one call.
+pub const write_buffer_frames: u32 = 64;
+
 /// Conventional file name suffix: the WAL of `app.zite` is `app.zite-wal`.
 pub const file_suffix = "-wal";
 
@@ -170,6 +173,14 @@ pub const Wal = struct {
     /// holds no commit.
     committed_page_count: ?PageNumber = null,
     frame_header_buffer: [FrameHeader.size]u8 = undefined,
+    /// Frames of the open transaction not yet written to the file, so a
+    /// transaction goes out in large writes. Flushed by every commit, by
+    /// sync, and when full; readFrame serves frames still in it.
+    frame_buffer: ?[]u8 = null,
+    /// Frame number of the first buffered frame.
+    buffered_first: FrameNumber = 0,
+    /// Frames in frame_buffer.
+    buffered: u32 = 0,
 
     /// Truncates `file` and starts an empty log with `salt`. Syncs unless
     /// `sync` is false.
@@ -207,7 +218,23 @@ pub const Wal = struct {
         return self;
     }
 
+    /// Writes the buffered frames with one call. On error they stay buffered.
+    fn flush(self: *Wal) Error!void {
+        if (self.buffered == 0) return;
+        const frame_size: usize = @intCast(self.frameSize());
+        try self.file.writeAt(self.frame_buffer.?[0 .. @as(usize, self.buffered) * frame_size], self.frameOffset(self.buffered_first));
+        self.buffered = 0;
+    }
+
+    fn frameBuffer(self: *Wal) Error![]u8 {
+        if (self.frame_buffer) |buffer| return buffer;
+        const buffer = try self.allocator.alloc(u8, @as(usize, @intCast(self.frameSize())) * write_buffer_frames);
+        self.frame_buffer = buffer;
+        return buffer;
+    }
+
     pub fn deinit(self: *Wal) void {
+        if (self.frame_buffer) |buffer| self.allocator.free(buffer);
         self.clearIndex();
         self.index.deinit(self.allocator);
         self.pending.deinit(self.allocator);
@@ -252,6 +279,12 @@ pub const Wal = struct {
     /// Reads the page stored in `frame` into `page`.
     pub fn readFrame(self: *Wal, frame: FrameNumber, page: []u8) (Error || error{ShortRead})!void {
         std.debug.assert(page.len == self.header.page_size);
+        if (self.buffered != 0 and frame >= self.buffered_first and frame - self.buffered_first < self.buffered) {
+            const frame_size: usize = @intCast(self.frameSize());
+            const slot = self.frame_buffer.?[@as(usize, frame - self.buffered_first) * frame_size ..][0..frame_size];
+            @memcpy(page, slot[FrameHeader.size..]);
+            return;
+        }
         try self.file.readExactAt(page, self.frameOffset(frame) + FrameHeader.size);
     }
 
@@ -271,11 +304,23 @@ pub const Wal = struct {
         header.checksum = chainChecksum(self.chain, &self.frame_header_buffer, page);
         std.mem.writeInt(u32, self.frame_header_buffer[FrameHeader.checksum_offset..][0..4], header.checksum, .little);
 
-        const offset = self.frameOffset(frame);
-        try self.file.writeAt(&self.frame_header_buffer, offset);
-        try self.file.writeAt(page, offset + FrameHeader.size);
+        try self.pending.ensureUnusedCapacity(self.allocator, 1);
+        const buffer = try self.frameBuffer();
+        if (self.buffered == write_buffer_frames) try self.flush();
+        if (self.buffered == 0) self.buffered_first = frame;
+        const frame_size: usize = @intCast(self.frameSize());
+        const slot = buffer[@as(usize, self.buffered) * frame_size ..][0..frame_size];
+        @memcpy(slot[0..FrameHeader.size], &self.frame_header_buffer);
+        @memcpy(slot[FrameHeader.size..], page);
+        self.buffered += 1;
+        if (header.isCommit()) {
+            self.flush() catch |err| {
+                self.buffered -= 1;
+                return err;
+            };
+        }
 
-        try self.pending.put(self.allocator, page_number, frame);
+        self.pending.putAssumeCapacity(page_number, frame);
         self.frame_count = frame + 1;
         self.chain = header.checksum;
         if (header.isCommit()) try self.commitPending(commit_page_count);
@@ -284,12 +329,15 @@ pub const Wal = struct {
     /// Forgets every frame of the open transaction. The next frame
     /// overwrites the first of them.
     pub fn rollback(self: *Wal) void {
+        // Commits flush, so every buffered frame belongs to this transaction.
+        self.buffered = 0;
         self.pending.clearRetainingCapacity();
         self.frame_count = self.committed_frames;
         self.chain = self.committed_chain;
     }
 
     pub fn sync(self: *Wal) Error!void {
+        try self.flush();
         try self.file.sync();
     }
 
@@ -611,4 +659,32 @@ fn fuzzRecovery(_: void, smith: *testing.Smith) anyerror!void {
 
 test "fuzz: WAL recovery never crashes on damaged logs" {
     try testing.fuzz({}, fuzzRecovery, .{});
+}
+
+test "frames beyond the write buffer read back before and after a flush" {
+    var mem = MemFile.init(testing.allocator);
+    defer mem.deinit();
+    var wal = try Wal.create(testing.allocator, mem.file(), test_page_size, 0, true);
+    defer wal.deinit();
+    var page: [test_page_size]u8 = undefined;
+    const extra_frames = 3;
+    const total: u32 = write_buffer_frames * 2 + extra_frames;
+    var i: u32 = 0;
+    while (i < total) : (i += 1) {
+        testPage(&page, i + 1, @truncate(i));
+        try wal.append(i + 1, &page, 0);
+    }
+    i = 0;
+    while (i < total) : (i += 1) try expectFrameValue(&wal, i, @truncate(i));
+    wal.rollback();
+    try testing.expect(!wal.hasPending());
+
+    const committed_value = 0xaa;
+    testPage(&page, 1, committed_value);
+    try wal.append(1, &page, 1);
+    try wal.sync();
+    var reopened = try Wal.open(testing.allocator, mem.file(), test_page_size, true);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(FrameNumber, 1), reopened.committed_frames);
+    try expectFrameValue(&reopened, 0, committed_value);
 }

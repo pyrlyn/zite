@@ -50,7 +50,7 @@ Split into PRs:
 | --- | --- | --- |
 | `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ☑ merged (#2) |
 | `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ☑ merged (#4) |
-| `m1/storage-api` | `src/storage/api.zig`: engine-neutral transactional key-value API, cursor contract, conformance suite, in-memory reference store | ◐ in review |
+| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints. Open: ZID overflow pages, page merge on delete, faster page checksums | ☑ merged (#5); edge-case conformance tests ◐ in review (#6) |
 | `m1/btree` | `storage-rel` B+tree: insert, delete, seek, range scan, property tests | ☐ |
 | `m1/coverage` | Coverage job in CI | ☐ |
 
@@ -420,7 +420,7 @@ before M3 freezes the storage API.
 | Nested transactions | Not in the plan yet. Proposed as savepoints (child dirty-page overlays) that also back SQL `SAVEPOINT`. | M2 |
 | Named databases | Partly: one file holds many tables and indexes through the catalog. A catalog tree of named B+trees is proposed for option B. | M1 (`m1/btree`) – M2 (catalog) |
 | dupsort | Not planned as such. Proposed through composite keys in storage-rel (needed for non-unique secondary indexes). | M1–M2 |
-| Cursors | Written down and tested in `m1/storage-api`: first, last, exact and at-least seeks, next, prev, before-first and after-last states, stability across the transaction's own writes, bounded ranges (`docs/storage-api.md`). | M1 |
+| Cursors | Part of the storage interface (`src/storage/api.zig`): first, last, seek (≥), next, prev and half-open ranges. `src/storage/conformance_test.zig` checks them on both engines, including byte order, seek edges, and position after inserts and deletes in the same transaction. After a call returns null the position is unspecified. | M1 |
 | Environment and map size limits | No map size in the page-cache design. Zite's own limits (page count, key and value size, cache size) are listed under *Limits and resource settings*. | M1–M3 |
 | Hot backup (`mdb_env_copy`) | Not in the plan yet. Proposed as an online copy from a reader snapshot (see *Backup*). | M2 (primitive), M4 (API) |
 
@@ -648,19 +648,13 @@ Resolved questions move to *Decisions* below.
    library itself prints nothing.
 27. **Integrity check surface** [M4]. Proposed: quick and full modes, run
    online on a snapshot, available from the driver, the C ABI and SQL.
-28. **Storage API shape** [before `m1/btree` builds on it]. Adopted
-   provisionally in `m1/storage-api`: the storage API is an engine-neutral
-   transactional key-value interface (collections, snapshot readers, one
-   writer, cursors); table engines (rel, graph, vector, `USING`) are a layer
-   on top, designed in M2–M3. The original task described one engine vtable
-   with tables, indexes and hooks; this split keeps the LMDB option open
-   (question 14). Confirm, or ask for the single-vtable design.
 
 ## Decisions
 
 | Date | Decision | Notes |
 | --- | --- | --- |
 | 2026-12-12 | License: MIT | Confirmed by the owner on PR #1. |
+| 2026-12-12 | Storage: LMDB Engine is the primary key-value store; the ZID Engine (own B+tree over the pager and WAL) is the fallback, behind one interface | Owner decision after the LMDB vs own-engine study. LMDB 0.9.36 is the only new dependency. Benchmarks in bench/results. |
 | 2026-12-12 | Concurrency: single writer, many snapshot readers over a shared WAL | Confirmed by the owner on PR #1. Row-level MVCC with concurrent writers stays possible later behind the same storage API. |
 
 ## Risks

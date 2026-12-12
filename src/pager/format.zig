@@ -20,9 +20,70 @@
 //! Page 0 is the header page. Its payload starts with `DatabaseHeader`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
-/// CRC-32C (Castagnoli). Hardware-accelerated on x86-64 with SSE 4.2.
-pub const Crc = std.hash.crc.@"CRC-32/ISCSI";
+/// CRC-32C (Castagnoli): the standard library's implementation, or the
+/// ARMv8 CRC32C instructions when the target has them (Apple silicon and
+/// most 64-bit Arm servers). Same results either way; see the test below.
+pub const Crc = if (has_arm_crc) ArmCrc32c else SoftCrc;
+
+const SoftCrc = std.hash.crc.@"CRC-32/ISCSI";
+const has_arm_crc = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .crc);
+
+const ArmCrc32c = struct {
+    state: u32,
+
+    const initial: u32 = 0xffffffff;
+    const word = @sizeOf(u64);
+
+    pub fn init() ArmCrc32c {
+        return .{ .state = initial };
+    }
+
+    pub fn update(self: *ArmCrc32c, bytes: []const u8) void {
+        var c = self.state;
+        var i: usize = 0;
+        while (i + word <= bytes.len) : (i += word) {
+            const d = std.mem.readInt(u64, bytes[i..][0..word], .little);
+            c = asm ("crc32cx %[ret:w], %[c:w], %[d]"
+                : [ret] "=r" (-> u32),
+                : [c] "r" (c),
+                  [d] "r" (d),
+            );
+        }
+        while (i < bytes.len) : (i += 1) {
+            const d: u32 = bytes[i];
+            c = asm ("crc32cb %[ret:w], %[c:w], %[d:w]"
+                : [ret] "=r" (-> u32),
+                : [c] "r" (c),
+                  [d] "r" (d),
+            );
+        }
+        self.state = c;
+    }
+
+    pub fn final(self: *ArmCrc32c) u32 {
+        return ~self.state;
+    }
+
+    pub fn hash(bytes: []const u8) u32 {
+        var crc = init();
+        crc.update(bytes);
+        return crc.final();
+    }
+};
+
+test "CRC-32C matches the standard library on every length and split" {
+    var data: [300]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 131 +% 7);
+    for (0..data.len) |len| {
+        try std.testing.expectEqual(SoftCrc.hash(data[0..len]), Crc.hash(data[0..len]));
+        var crc = Crc.init();
+        crc.update(data[0 .. len / 3]);
+        crc.update(data[len / 3 .. len]);
+        try std.testing.expectEqual(SoftCrc.hash(data[0..len]), crc.final());
+    }
+}
 
 pub const PageNumber = u32;
 pub const Lsn = u64;

@@ -4,7 +4,12 @@
     // Changing this has security and trust implications.
     .fingerprint = 0x144b466edfc31ab3,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .lmdb = .{
+            .url = "https://github.com/LMDB/lmdb/archive/refs/tags/LMDB_0.9.36.tar.gz",
+            .hash = "N-V-__8AAJZ4CAArz0CoxHJrFwzJI5Ypf4wjJtYU5NMxDGbp",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

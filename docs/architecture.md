@@ -158,23 +158,20 @@ a position in the SQL text. The code list is part of the ABI.
 
 ## Storage engine interface
 
-The storage layer is split in two:
+The storage layer (`src/storage/api.zig`, M1) is one transactional, ordered
+key-value interface: `Store`, `Txn`, `Cursor` and `Range`. Two engines sit
+behind it, picked at open time with `Config.engine`:
 
-1. **Storage API** (`src/storage/api.zig`, M1): a transactional, ordered
-   key-value store with named collections, snapshot readers, one writer,
-   cursors with a written contract, bounded ranges and per-collection
-   statistics. It is engine-neutral on purpose: the storage engine study
-   compares a Zite B+tree over the pager and WAL with LMDB, and either must
-   fit behind it. Details: [storage-api.md](storage-api.md).
-2. **Table engines** (M2–M3, on top of the API): map tables, indexes and
-   engine-specific structures onto collections, encode rows with the type
-   system, maintain indexes, feed the planner, and expose engine-specific
-   operations (vector search, graph traversal). Every collection lives in the
-   same store and the same transaction, so one transaction spans tables in
-   different engines atomically.
+- **LMDB Engine** (primary): a thin wrapper over LMDB.
+- **ZID Engine** (fallback): Zite's own B+tree over the pager and WAL.
 
-The API is versioned. A store declares the API version it was built
-against and the module registry rejects incompatible versions at open time.
+Code above the storage layer never names an engine, so switching engines
+changes no other code. The contract, configuration and benchmarks are in
+[storage.md](storage.md).
+
+The table engines below (M2–M3) are built on this layer: they map tables,
+indexes and engine-specific structures onto keys in the same store, so one
+transaction can span tables of every kind.
 
 Tables declare their engine: `CREATE TABLE t (...) USING graph`. Without
 `USING`, the default engine (`rel`) is used.

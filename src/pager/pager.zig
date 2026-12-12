@@ -21,6 +21,7 @@
 //! writer, many readers; see docs/architecture.md).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const format = @import("format.zig");
 const cache_mod = @import("cache.zig");
 const wal_mod = @import("wal.zig");
@@ -35,6 +36,12 @@ const Wal = wal_mod.Wal;
 
 /// Default cache size in pages (4 MiB at the default page size).
 pub const default_cache_pages: u32 = 1024;
+
+/// Consecutive pages a checkpoint writes with one call.
+const checkpoint_run_pages: usize = 64;
+
+/// `Page.frame` of a page served from the memory map.
+const mapped_frame: FrameIndex = std.math.maxInt(FrameIndex);
 
 /// Default log size, in frames, that triggers an automatic checkpoint
 /// (about 4 MiB at the default page size).
@@ -63,6 +70,10 @@ pub const Options = struct {
     /// Checkpoint after a commit once the log holds at least this many
     /// frames. 0 disables automatic checkpoints.
     autocheckpoint_frames: u32 = default_autocheckpoint_frames,
+    /// Bytes of address space to map the main file with for `getReadOnly`.
+    /// 0 disables memory-mapped reads. Pages past the map, past the end of
+    /// the main file, or newer in the log are read through the cache.
+    mmap_size: usize = 0,
 };
 
 pub const Error = vfs.Error || format.PageError || DatabaseHeader.DecodeError || PageCache.Error || wal_mod.Error || error{
@@ -108,6 +119,14 @@ pub const Pager = struct {
     last_checkpoint_error: ?Error = null,
     /// Successful checkpoints since this pager was opened.
     checkpoint_count: u64 = 0,
+    /// Read-only map of the main file, if enabled and supported.
+    mapping: ?vfs.Mapping = null,
+    /// Pages wholly inside both the main file and the map.
+    mapped_pages: PageNumber = 0,
+    /// Main-file pages whose checksum was verified since open (or that this
+    /// pager wrote itself). A page is verified once per open, not on every
+    /// cache fill: later reads of the same unchanged bytes skip the check.
+    verified: std.DynamicBitSetUnmanaged = .{},
 
     /// Creates a new, empty database. `file` must be empty; `wal_file` is
     /// truncated. Both are synced before this returns (unless
@@ -188,7 +207,17 @@ pub const Pager = struct {
         var cache = try PageCache.init(allocator, header.page_size, options.cache_pages);
         errdefer cache.deinit();
         const scratch = try allocator.alloc(u8, header.page_size);
+        errdefer allocator.free(scratch);
+        var mapping: ?vfs.Mapping = null;
+        var mapped_pages: PageNumber = 0;
+        if (options.mmap_size >= header.page_size) {
+            mapping = file.map(options.mmap_size);
+            if (mapping != null) mapped_pages = mappedPageCount(try file.length(), options.mmap_size, header.page_size);
+        }
         return .{
+            .mapping = mapping,
+            .mapped_pages = mapped_pages,
+
             .allocator = allocator,
             .file = file,
             .wal = wal,
@@ -202,7 +231,14 @@ pub const Pager = struct {
         };
     }
 
+    fn mappedPageCount(file_length: u64, map_length: usize, page_size: u32) PageNumber {
+        const covered = @min(file_length, map_length) / page_size;
+        return @intCast(@min(covered, std.math.maxInt(PageNumber)));
+    }
+
     fn deinitBuffers(self: *Pager) void {
+        if (self.mapping) |m| m.unmap();
+        self.verified.deinit(self.allocator);
         self.allocator.free(self.scratch);
         self.cache.deinit();
     }
@@ -250,9 +286,48 @@ pub const Pager = struct {
             self.cache.discard(index);
         }
         const bytes = self.cache.data(index);
-        try self.readPage(number, bytes);
-        _ = try format.verify(bytes, number);
+        if (self.wal.findLatest(number)) |frame| {
+            try self.wal.readFrame(frame, bytes);
+            _ = try format.verify(bytes, number);
+        } else {
+            try self.file.readExactAt(bytes, self.offsetOf(number));
+            try self.verifyMainPage(bytes, number);
+        }
         return self.handle(index, number);
+    }
+
+    /// Like `get`, but may return the page straight from the memory map
+    /// of the main file, without a copy or a cache frame. The page must not
+    /// be modified (the map is read-only). Falls back to `get`.
+    pub fn getReadOnly(self: *Pager, number: PageNumber) Error!Page {
+        const m = self.mapping orelse return self.get(number);
+        if (number == format.header_page_number or number >= self.header.page_count) {
+            return error.PageOutOfRange;
+        }
+        if (number >= self.mapped_pages or self.cache.lookup(number) != null or self.wal.findLatest(number) != null) {
+            return self.get(number);
+        }
+        const bytes = m.bytes[@intCast(self.offsetOf(number))..][0..self.header.page_size];
+        try self.verifyMainPage(bytes, number);
+        return .{ .pager = self, .frame = mapped_frame, .number = number, .mapped = bytes.ptr };
+    }
+
+    fn isVerified(self: *const Pager, number: PageNumber) bool {
+        return number < self.verified.bit_length and self.verified.isSet(number);
+    }
+
+    fn markVerified(self: *Pager, number: PageNumber) Error!void {
+        if (number >= self.verified.bit_length) {
+            const wanted = @max(@as(usize, number) + 1, self.verified.bit_length * 2);
+            try self.verified.resize(self.allocator, wanted, false);
+        }
+        self.verified.set(number);
+    }
+
+    fn verifyMainPage(self: *Pager, bytes: []const u8, number: PageNumber) Error!void {
+        if (self.isVerified(number)) return;
+        _ = try format.verify(bytes, number);
+        try self.markVerified(number);
     }
 
     /// Allocates a page, reusing the freelist first, and initializes it as
@@ -364,15 +439,46 @@ pub const Pager = struct {
         // The log must be durable before the main file is overwritten: if
         // the copy is torn by a crash, recovery rebuilds it from the log.
         if (sync_files) try self.wal.sync();
-        var it = self.wal.latestCommitted();
-        while (it.next()) |entry| {
-            try self.wal.readFrame(entry.frame, self.scratch);
-            try self.file.writeAt(self.scratch, self.offsetOf(entry.page));
-        }
+        try self.copyLogToMain();
         if (sync_files) try self.file.sync();
         try self.wal.reset(sync_files);
         self.last_checkpoint_error = null;
         self.checkpoint_count += 1;
+    }
+
+    /// Copies the latest committed version of every logged page into the
+    /// main file in page order, one write per run of consecutive pages.
+    fn copyLogToMain(self: *Pager) Error!void {
+        const entries = try self.allocator.alloc(wal_mod.Wal.LatestEntry, self.wal.index.count());
+        defer self.allocator.free(entries);
+        var it = self.wal.latestCommitted();
+        var n: usize = 0;
+        while (it.next()) |entry| : (n += 1) entries[n] = entry;
+        std.mem.sort(wal_mod.Wal.LatestEntry, entries, {}, lessByPage);
+
+        const page_size: usize = self.header.page_size;
+        const run_buffer = try self.allocator.alloc(u8, page_size * checkpoint_run_pages);
+        defer self.allocator.free(run_buffer);
+        var i: usize = 0;
+        while (i < entries.len) {
+            var run: usize = 0;
+            while (run < checkpoint_run_pages and i + run < entries.len and entries[i + run].page == entries[i].page + run) : (run += 1) {
+                try self.wal.readFrame(entries[i + run].frame, run_buffer[run * page_size ..][0..page_size]);
+            }
+            try self.file.writeAt(run_buffer[0 .. run * page_size], self.offsetOf(entries[i].page));
+            // New bytes on disk: verify them again on their next read.
+            for (entries[i .. i + run]) |entry| {
+                if (entry.page < self.verified.bit_length) self.verified.unset(entry.page);
+            }
+            i += run;
+        }
+        if (self.mapping) |m| {
+            self.mapped_pages = mappedPageCount(try self.file.length(), m.bytes.len, self.header.page_size);
+        }
+    }
+
+    fn lessByPage(_: void, a: wal_mod.Wal.LatestEntry, b: wal_mod.Wal.LatestEntry) bool {
+        return a.page < b.page;
     }
 
     fn appendTransaction(self: *Pager, next_header: DatabaseHeader) Error!void {
@@ -446,10 +552,15 @@ pub const Page = struct {
     pager: *Pager,
     frame: FrameIndex,
     number: PageNumber,
+    /// Set for a page served from the memory map (`Pager.getReadOnly`).
+    mapped: ?[*]const u8 = null,
 
     /// The whole page, including the page header. Storage engines should
     /// normally use `payload`.
     pub fn bytes(self: Page) []u8 {
+        // A mapped page is read-only memory; callers of getReadOnly promise
+        // not to write it, and a write would fault.
+        if (self.mapped) |ptr| return @constCast(ptr)[0..self.pager.header.page_size];
         return self.pager.cache.data(self.frame);
     }
 
@@ -464,11 +575,12 @@ pub const Page = struct {
 
     /// Records that the page changed and must be written by `commit`.
     pub fn markDirty(self: Page) void {
+        std.debug.assert(self.mapped == null);
         self.pager.cache.markDirty(self.frame);
     }
 
     pub fn release(self: *Page) void {
-        self.pager.cache.unpin(self.frame);
+        if (self.mapped == null) self.pager.cache.unpin(self.frame);
         self.* = undefined;
     }
 };
@@ -1069,4 +1181,73 @@ test "model test: random operations with evictions, rollbacks and reopens" {
         var prng = std.Random.DefaultPrng.init(seed);
         try runModelTest(prng.random(), operations_per_seed);
     }
+}
+
+const test_map_size: usize = 1 << 20;
+
+fn evictCache(pager: *Pager) !void {
+    var i: u32 = 0;
+    while (i < cache_mod.min_capacity) : (i += 1) _ = try allocateWithPattern(pager, 2);
+    try pager.commit();
+    try pager.checkpoint();
+}
+
+test "read-only pages come from the memory map, and the log still wins" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try vfs.OsFile.open(testing.io, tmp.dir, "db", .{ .mode = .create_new });
+    defer db.close();
+    var log = try vfs.OsFile.open(testing.io, tmp.dir, "db-wal", .{ .mode = .open_or_create, .lock = false });
+    defer log.close();
+    var options = small_options;
+    options.mmap_size = test_map_size;
+    var pager = try Pager.create(testing.allocator, db.file(), log.file(), options);
+    defer pager.deinit();
+
+    const first_seed = 7;
+    const second_seed = 8;
+    const number = try allocateWithPattern(&pager, first_seed);
+    try pager.commit();
+    {
+        // Only in the log so far: served through the cache.
+        var page = try pager.getReadOnly(number);
+        defer page.release();
+        try testing.expect(page.mapped == null);
+        try expectPattern(page.payload(), first_seed);
+    }
+    try pager.checkpoint();
+    try evictCache(&pager);
+    {
+        var page = try pager.getReadOnly(number);
+        defer page.release();
+        try testing.expect(page.mapped != null);
+        try expectPattern(page.payload(), first_seed);
+    }
+    {
+        var page = try pager.get(number);
+        fillPattern(page.payload(), second_seed);
+        page.markDirty();
+        page.release();
+    }
+    try pager.commit();
+    try evictCache(&pager);
+    {
+        // Checkpointed: the map shows the new bytes, verified again.
+        var page = try pager.getReadOnly(number);
+        defer page.release();
+        try expectPattern(page.payload(), second_seed);
+    }
+    // Corruption written after the last read is caught on the next first
+    // read after a checkpoint rewrote the page.
+    {
+        var page = try pager.get(number);
+        fillPattern(page.payload(), first_seed);
+        page.markDirty();
+        page.release();
+    }
+    try pager.commit();
+    try evictCache(&pager);
+    try db.file().writeAt(&.{0xee}, @as(u64, number) * small_page_size + format.PageHeader.size);
+    try testing.expectError(error.ChecksumMismatch, pager.getReadOnly(number));
 }
