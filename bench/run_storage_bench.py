@@ -20,6 +20,7 @@ import shutil
 import statistics
 import sys
 import tempfile
+import time
 
 BENCH = os.path.join("zig-out", "bin", "zite-storage-bench")
 ENGINES = ["lmdb", "zid"]
@@ -32,6 +33,10 @@ SINGLE_COMMITS = 200
 PHASES = [("load", LOAD_BATCH), ("mixed", MIXED_OPS), ("scan", 0), ("single", SINGLE_COMMITS)]
 SIDE_SUFFIXES = ["", "-lock", "-wal"]
 MIB = 1 << 20
+# Pause after flushing dirty pages before each phase, so writeback left by
+# the previous phase (F_FULLFSYNC flushes the whole drive cache) does not
+# land in the next phase's timings. Applies to both engines.
+SETTLE_SECONDS = 2
 OUT_PREFIX = os.path.join("bench", "results", "storage")
 
 
@@ -48,7 +53,13 @@ def total_size(path):
     return sum(os.path.getsize(f) for f in db_files(path))
 
 
+def settle():
+    os.sync()
+    time.sleep(SETTLE_SECONDS)
+
+
 def run_phase(engine, path, phase, records, value, param, page_size):
+    settle()
     cmd = [BENCH, engine, path, phase, str(records), str(value), str(param)]
     if engine == "zid":
         cmd.append(str(page_size))

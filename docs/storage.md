@@ -82,6 +82,23 @@ Speed features (round 2):
   stays the default. The cache is sized in bytes (64 MiB by default) so a
   larger page size does not grow memory.
 
+Speed features (round 3):
+
+- Interleaved CRC-32C. On ARMv8 with the CRC extension the page checksum
+  runs three independent CRC32C instruction chains over consecutive
+  256-byte blocks and joins them with compile-time shift tables (feeding
+  zero bytes is linear in the CRC register). Same polynomial and same
+  values as before: no file-format change. Other targets use the standard
+  library's CRC-32C. Tests compare every length and split with the
+  reference implementation.
+- Map-backed cache fills. A cache miss inside a write transaction copies
+  the page from the main-file map instead of calling pread. Costs resident
+  memory: the touched part of the file counts toward RSS during a load
+  (still well under LMDB's, which maps and dirties the whole file). With
+  Config.mmap_reads = false there is no map and misses use pread.
+- Cursors in read transactions no longer copy each key for a possible
+  re-seek; only write transactions can change the tree under a cursor.
+
 ## Picking a backend
 
 - Build time: -Dlmdb=false removes the LMDB Engine (no C code, no libc);

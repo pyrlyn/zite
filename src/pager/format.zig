@@ -24,41 +24,107 @@ const builtin = @import("builtin");
 
 /// CRC-32C (Castagnoli): the standard library's implementation, or the
 /// ARMv8 CRC32C instructions when the target has them (Apple silicon and
-/// most 64-bit Arm servers). Same results either way; see the test below.
+/// most 64-bit Arm servers). Same results either way; see the tests below.
 pub const Crc = if (has_arm_crc) ArmCrc32c else SoftCrc;
 
 const SoftCrc = std.hash.crc.@"CRC-32/ISCSI";
 const has_arm_crc = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .crc);
 
+/// Reflected CRC-32C polynomial: the form the hardware instructions use.
+const reflected_poly: u32 = 0x82F63B78;
+/// Independent streams in one interleaved step. The CRC32C instruction
+/// has a latency of about three cycles and a throughput of one per cycle,
+/// so three dependency chains keep it busy.
+const stream_count = 3;
+/// Bytes each stream covers in one step.
+const stream_block: usize = 256;
+const byte_bits = 8;
+const word = @sizeOf(u64);
+
+/// The CRC register after feeding `bytes` zero bytes, starting from
+/// `state`. Bit-at-a-time; used only at compile time to build tables.
+fn shiftZeros(state: u32, bytes: usize) u32 {
+    var s = state;
+    for (0..bytes * byte_bits) |_| s = if (s & 1 != 0) (s >> 1) ^ reflected_poly else s >> 1;
+    return s;
+}
+
+/// Feeding zero bytes is linear in the register, so it is a 32x32 bit
+/// matrix; stored as four byte-indexed tables.
+const ShiftTable = [4][256]u32;
+
+fn makeShiftTable(comptime bytes: usize) ShiftTable {
+    @setEvalBranchQuota(20_000_000);
+    const register_bits = 32;
+    var basis: [register_bits]u32 = undefined;
+    for (0..register_bits) |i| basis[i] = shiftZeros(@as(u32, 1) << @intCast(i), bytes);
+    var table: ShiftTable = undefined;
+    for (0..4) |k| {
+        for (0..256) |b| {
+            var v: u32 = 0;
+            for (0..byte_bits) |bit| {
+                if ((b >> @intCast(bit)) & 1 != 0) v ^= basis[k * byte_bits + bit];
+            }
+            table[k][b] = v;
+        }
+    }
+    return table;
+}
+
+const shift_one_block = makeShiftTable(stream_block);
+const shift_two_blocks = makeShiftTable(2 * stream_block);
+
+inline fn applyShift(table: *const ShiftTable, s: u32) u32 {
+    return table[0][s & 0xff] ^ table[1][(s >> 8) & 0xff] ^ table[2][(s >> 16) & 0xff] ^ table[3][s >> 24];
+}
+
+inline fn crcWord(c: u32, d: u64) u32 {
+    return asm ("crc32cx %[ret:w], %[c:w], %[d]"
+        : [ret] "=r" (-> u32),
+        : [c] "r" (c),
+          [d] "r" (d),
+    );
+}
+
+inline fn crcByte(c: u32, d: u8) u32 {
+    const wide: u32 = d;
+    return asm ("crc32cb %[ret:w], %[c:w], %[d:w]"
+        : [ret] "=r" (-> u32),
+        : [c] "r" (c),
+          [d] "r" (wide),
+    );
+}
+
 const ArmCrc32c = struct {
     state: u32,
 
     const initial: u32 = 0xffffffff;
-    const word = @sizeOf(u64);
 
     pub fn init() ArmCrc32c {
         return .{ .state = initial };
     }
 
+    /// Three streams over consecutive blocks A, B and C, then
+    /// crc(A B C) = shift(crc A, 2 blocks) ^ shift(crc B from 0, 1 block)
+    /// ^ crc C from 0, because feeding data is linear in the register.
     pub fn update(self: *ArmCrc32c, bytes: []const u8) void {
         var c = self.state;
         var i: usize = 0;
-        while (i + word <= bytes.len) : (i += word) {
-            const d = std.mem.readInt(u64, bytes[i..][0..word], .little);
-            c = asm ("crc32cx %[ret:w], %[c:w], %[d]"
-                : [ret] "=r" (-> u32),
-                : [c] "r" (c),
-                  [d] "r" (d),
-            );
+        const step = stream_count * stream_block;
+        while (i + step <= bytes.len) : (i += step) {
+            var a = c;
+            var b: u32 = 0;
+            var d: u32 = 0;
+            var j: usize = 0;
+            while (j < stream_block) : (j += word) {
+                a = crcWord(a, std.mem.readInt(u64, bytes[i + j ..][0..word], .little));
+                b = crcWord(b, std.mem.readInt(u64, bytes[i + stream_block + j ..][0..word], .little));
+                d = crcWord(d, std.mem.readInt(u64, bytes[i + 2 * stream_block + j ..][0..word], .little));
+            }
+            c = applyShift(&shift_two_blocks, a) ^ applyShift(&shift_one_block, b) ^ d;
         }
-        while (i < bytes.len) : (i += 1) {
-            const d: u32 = bytes[i];
-            c = asm ("crc32cb %[ret:w], %[c:w], %[d:w]"
-                : [ret] "=r" (-> u32),
-                : [c] "r" (c),
-                  [d] "r" (d),
-            );
-        }
+        while (i + word <= bytes.len) : (i += word) c = crcWord(c, std.mem.readInt(u64, bytes[i..][0..word], .little));
+        while (i < bytes.len) : (i += 1) c = crcByte(c, bytes[i]);
         self.state = c;
     }
 
@@ -72,6 +138,28 @@ const ArmCrc32c = struct {
         return crc.final();
     }
 };
+
+test "interleaved CRC-32C matches the reference on long inputs and splits" {
+    const long_len = 3 * stream_count * stream_block + 77;
+    var data: [long_len]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xC4C);
+    prng.random().bytes(&data);
+    var len: usize = 0;
+    while (len <= data.len) : (len += 37) {
+        try std.testing.expectEqual(SoftCrc.hash(data[0..len]), Crc.hash(data[0..len]));
+        var crc = Crc.init();
+        crc.update(data[0 .. len / 2]);
+        crc.update(data[len / 2 .. len]);
+        try std.testing.expectEqual(SoftCrc.hash(data[0..len]), crc.final());
+    }
+    // Every page size the format allows.
+    var page_size: usize = min_page_size;
+    var page: [max_page_size]u8 = undefined;
+    prng.random().bytes(&page);
+    while (page_size <= max_page_size) : (page_size *= 2) {
+        try std.testing.expectEqual(SoftCrc.hash(page[0..page_size]), Crc.hash(page[0..page_size]));
+    }
+}
 
 test "CRC-32C matches the standard library on every length and split" {
     var data: [300]u8 = undefined;

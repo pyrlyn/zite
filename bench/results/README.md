@@ -1,6 +1,7 @@
 # Storage benchmark notes (LMDB Engine vs ZID Engine)
 
-Raw numbers: [storage.md](storage.md) / [storage.json](storage.json) (round 2,
+Raw numbers: [storage.md](storage.md) / [storage.json](storage.json) (round 3, 3 runs),
+[storage-round2.md](storage-round2.md) / [storage-round2.json](storage-round2.json) (round 2,
 3 runs) and [storage-round1.md](storage-round1.md) /
 [storage-round1.json](storage-round1.json) (round 1, 1 run). Produced by
 `python3 bench/run_storage_bench.py --runs 3` after `zig build bench`.
@@ -15,6 +16,52 @@ Raw numbers: [storage.md](storage.md) / [storage.json](storage.json) (round 2,
 - ZID: 64 MiB page cache; 4 KiB pages for 100 B values, 8 KiB pages for
   1 KiB values; memory-mapped reads on. LMDB: defaults, whole-file map.
 - Each cell below is the median of 3 runs, with (min-max). Round 1 is one run.
+
+## Round 2 vs round 3 vs LMDB
+
+| Dataset | Metric | ZID round 2 | ZID round 3 | LMDB | ZID r3 / LMDB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 10M x 100 B | random load ops/s | 95,819 (93,758-101,036) | 98,478 (97,860-104,602) | 93,855 (88,823-101,849) | 1.05x |
+| 10M x 100 B | mixed ops/s | 72,217 (31,771-78,695) | 81,818 (76,410-83,972) | 38,868 (34,986-40,589) | 2.11x |
+| 10M x 100 B | full scan entries/s | 26,628,981 (26,154,811-26,748,299) | 26,694,940 (25,588,206-28,587,203) | 40,888,041 (38,477,706-41,233,040) | 0.65x |
+| 10M x 100 B | durable commit p50 ms | 4.0 (4.0-4.1) | 4.0 (4.0-4.1) | 8.9 (8.1-9.0) | 0.45x |
+| 10M x 100 B | durable commit p99 ms | 8.0 (6.7-8.0) | 9.0 (8.0-10.1) | 13.8 (13.0-14.0) | 0.65x |
+| 10M x 100 B | peak RSS load MiB | 93 (91-93) | 1,767 (1,767-1,768) | 4,794 (4,794-4,795) | 0.37x |
+| 10M x 100 B | peak RSS scan MiB | 1,712 | 1,712 (1,712-1,712) | 1,761 | 0.97x |
+| 10M x 100 B | files MiB | 1,709 | 1,709 | 3,792 | 0.45x |
+| 2M x 1 KiB | random load ops/s | 48,880 (45,066-53,817) | 53,384 (51,231-54,571) | 66,563 (60,184-72,309) | 0.80x |
+| 2M x 1 KiB | mixed ops/s | 55,562 (53,755-56,133) | 58,218 (38,742-58,936) | 34,400 (28,469-37,017) | 1.69x |
+| 2M x 1 KiB | full scan entries/s | 3,691,740 (3,628,244-3,825,721) | 4,311,298 (4,194,736-4,394,801) | 8,321,152 (7,189,396-8,565,946) | 0.52x |
+| 2M x 1 KiB | durable commit p50 ms | 13.6 (4.7-13.6) | 4.0 (4.0-4.1) | 9.0 (8.1-9.1) | 0.45x |
+| 2M x 1 KiB | durable commit p99 ms | 25.0 (9.9-27.7) | 7.9 (5.2-10.0) | 16.0 (14.5-17.0) | 0.50x |
+| 2M x 1 KiB | peak RSS load MiB | 103 (103-104) | 2,781 (2,779-2,781) | 6,279 (6,279-6,280) | 0.44x |
+| 2M x 1 KiB | peak RSS scan MiB | 3,096 (3,096-3,096) | 3,096 (3,096-3,096) | 3,086 (3,086-3,086) | 1.00x |
+| 2M x 1 KiB | files MiB | 3,094 | 3,094 | 5,419 | 0.57x |
+
+## What round 3 changed (sampled with macOS `sample` first)
+
+1. Three-way interleaved CRC-32C on ARMv8 (same values, no format change).
+2. Write-transaction cache misses copy from the main-file map instead of
+   pread. Random load: +3% (100 B) and +9% (1 KiB). Cost: load RSS now
+   tracks the touched file (1.8 / 2.8 GiB), still 0.37-0.44x LMDB's.
+3. Read-only cursors skip the per-entry key copy.
+4. The runner calls os.sync() and waits 2 s before every phase (both
+   engines). The 2M x 1 KiB commit latency settled at 4.0 ms p50 in all
+   three runs (round 2: 4.7-13.6 ms), and the 10M x 100 B mixed range is
+   now 76-84 k (round 2 had a 31.8 k outlier). One 1 KiB mixed run still
+   dropped to 38.7 k, so some noise is left.
+
+## Where ZID stands after round 3
+
+- Wins: random load at 10M x 100 B (1.05x, but the min-max ranges
+  overlap), mixed (1.7-2.1x), commit p50/p99 (0.45-0.65x), files
+  (0.45-0.57x), load RSS (0.37-0.44x, down from a 50x margin).
+- Still loses: random load at 2M x 1 KiB (0.80x) and full scan (0.65x and
+  0.52x). A hot in-process profile shows that the scan is CPU-bound in the
+  cursor step (Cursor.settleForward, about 38 ns per entry), not in
+  checksums. Next: a tighter leaf iterator (cached slot and cell pointers
+  per leaf, no per-entry bounds or state checks) and overflow pages for
+  1 KiB values.
 
 ## Round 1 vs round 2 vs LMDB
 

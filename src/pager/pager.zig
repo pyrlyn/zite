@@ -290,7 +290,12 @@ pub const Pager = struct {
             try self.wal.readFrame(frame, bytes);
             _ = try format.verify(bytes, number);
         } else {
-            try self.file.readExactAt(bytes, self.offsetOf(number));
+            if (self.mappedBytes(number)) |mapped| {
+                // Copy from the map: no system call per cache miss.
+                @memcpy(bytes, mapped);
+            } else {
+                try self.file.readExactAt(bytes, self.offsetOf(number));
+            }
             try self.verifyMainPage(bytes, number);
         }
         return self.handle(index, number);
@@ -307,9 +312,17 @@ pub const Pager = struct {
         if (number >= self.mapped_pages or self.cache.lookup(number) != null or self.wal.findLatest(number) != null) {
             return self.get(number);
         }
-        const bytes = m.bytes[@intCast(self.offsetOf(number))..][0..self.header.page_size];
+        _ = m;
+        const bytes = self.mappedBytes(number).?;
         try self.verifyMainPage(bytes, number);
         return .{ .pager = self, .frame = mapped_frame, .number = number, .mapped = bytes.ptr };
+    }
+
+    /// The main-file bytes of a page through the map, if the map covers it.
+    fn mappedBytes(self: *const Pager, number: PageNumber) ?[]const u8 {
+        const m = self.mapping orelse return null;
+        if (number >= self.mapped_pages) return null;
+        return m.bytes[@intCast(self.offsetOf(number))..][0..self.header.page_size];
     }
 
     fn isVerified(self: *const Pager, number: PageNumber) bool {
