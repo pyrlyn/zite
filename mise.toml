@@ -33,7 +33,10 @@ description = "Run Zig's integrated fuzzer over every fuzz test for a bounded nu
 # ReleaseSafe forces the LLVM backend. Debug builds on x86-64 use Zig's
 # self-hosted backend, which emits no fuzzer coverage instrumentation
 # ("pcs_len was zero"); safety checks stay on in ReleaseSafe.
-run = "zig build test --fuzz=50000 -Doptimize=ReleaseSafe"
+# -Dlmdb=false: the fuzz targets cover the pager and WAL; LMDB's C code
+# built with fuzz instrumentation fails to link (missing
+# __sanitizer_cov_* symbols).
+run = "zig build test --fuzz=50000 -Doptimize=ReleaseSafe -Dlmdb=false"
 
 [tasks."fmt"]
 description = "Format Zig and CUE sources in place"
