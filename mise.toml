@@ -17,7 +17,10 @@ run = "zig build test --summary all"
 
 [tasks.fuzz]
 description = "Run Zig's integrated fuzzer over every fuzz test for a bounded number of runs"
-run = "zig build test --fuzz=50000"
+# ReleaseSafe forces the LLVM backend. Debug builds on x86-64 use Zig's
+# self-hosted backend, which emits no fuzzer coverage instrumentation
+# ("pcs_len was zero"); safety checks stay on in ReleaseSafe.
+run = "zig build test --fuzz=50000 -Doptimize=ReleaseSafe"
 
 [tasks."fmt"]
 description = "Format Zig and CUE sources in place"

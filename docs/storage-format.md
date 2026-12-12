@@ -132,5 +132,8 @@ What the tests cover:
 - The freelist uses one page per free page and never shrinks the file.
 - The fuzz targets have no committed corpus yet; the fuzzer starts from
   empty input each run.
+- `mise run fuzz` builds in ReleaseSafe: on x86-64, Debug builds use Zig's
+  self-hosted backend, which produces no coverage data for the fuzzer
+  (CI failed with "pcs_len was zero" before this was fixed).
 - The file size is not synced at the directory level after creation
   (`fsync` of the parent directory); this lands with the WAL.
