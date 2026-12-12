@@ -62,6 +62,26 @@ leaf starts a new page, so sequential loads produce full pages. Page 1
 holds the root, height and entry count. Files: path and path-wal; close
 checkpoints the log into the main file.
 
+Speed features (round 2):
+
+- Memory-mapped reads. Read transactions get clean pages straight from a
+  read-only map of the main file (Pager.getReadOnly): no copy, no cache
+  frame, no system call. Pages newer in the log, dirty pages and pages
+  past the map go through the cache as before. Write transactions always
+  use the cache. Turn it off with Config.mmap_reads = false.
+- Verify once. A page's checksum is checked the first time it is read
+  from the main file after open, not on every cache fill or map access. A
+  checkpoint that rewrites a page clears its mark, so the new bytes are
+  checked on their next read. Log frames are checked on every read.
+- Buffered log writes. A transaction's frames are collected and written
+  64 at a time; commit and sync flush. Checkpoints copy pages in page
+  order with one write per run of consecutive pages, and run every 65 536
+  frames by default (Config.autocheckpoint_frames).
+- Page size. Config.page_size picks 512 B to 64 KiB at creation. 8 KiB
+  pages measured fastest for 1 KiB values (more entries per page); 4 KiB
+  stays the default. The cache is sized in bytes (64 MiB by default) so a
+  larger page size does not grow memory.
+
 ## Picking a backend
 
 - Build time: -Dlmdb=false removes the LMDB Engine (no C code, no libc);
@@ -86,8 +106,14 @@ cursor stability across writes.
 ## Limitations
 
 - ZID: no page merge on delete (empty leaves stay until rewritten), no
-  overflow pages: key + value must fit a third of a page (about 1.3 KiB at
-  4 KiB pages; see zid.maxEntrySize). Single process, single transaction
+  overflow pages yet: key + value must fit a third of a page (about 1.3
+  KiB at 4 KiB pages, 2.7 KiB at 8 KiB; see zid.maxEntrySize). Use a larger
+  page size for bigger values.
+- ZID with memory-mapped reads: pages a read transaction touches count as
+  resident memory, as with LMDB, so a full scan's peak RSS approaches the
+  file size (still about half of LMDB's, since the file is about half the
+  size). These are clean, reclaimable file pages. Set mmap_reads = false to
+  keep RSS at the 64 MiB cache, at a lower scan speed. Single process, single transaction
   at a time; snapshot readers concurrent with a writer are not wired yet.
 - LMDB: map size is fixed at open; values are limited only by the map.
 - The interface has no named sub-databases, duplicate keys or nested
