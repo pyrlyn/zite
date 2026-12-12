@@ -135,46 +135,48 @@ benchmark goals hold.
 These need the owner's input. Each lists a proposal; the milestone in
 brackets is the latest point the decision is needed.
 
-1. **License** [before merging M0]. M0 proposes MIT. Alternatives: Apache-2.0,
-   dual MIT/Apache-2.0 (common in the Rust ecosystem), or public domain like
-   SQLite.
-2. **Concurrency model** [M1]. Proposed: single writer, many snapshot
-   readers over a shared WAL (see architecture.md). Alternative: full MVCC
-   with concurrent writers from the start, which is much more work and
-   slower to reach the M1–M5 benchmarks.
-3. **Multi-process access** [M1]. Must two processes be able to open the same
+Resolved questions move to *Decisions* below.
+
+1. **Multi-process access** [M1]. Must two processes be able to open the same
    file at once (like SQLite), or is one process per file acceptable for
    v0.1? Multi-process needs shared-memory WAL index and file locks on every
    platform.
-4. **Supported platforms** [M1]. CI covers Linux and macOS. Is Windows a
+2. **Supported platforms** [M1]. CI covers Linux and macOS. Is Windows a
    v0.1 target? It affects the OS layer and fsync/locking semantics. Are
    32-bit and big-endian targets in scope?
-5. **File format stability** [M1]. Proposed: no on-disk compatibility
+3. **File format stability** [M1]. Proposed: no on-disk compatibility
    promise before v1.0; a format version in the header that refuses
    unknown versions.
-6. **Default page size** [M1]. Proposed 4 KiB, configurable at creation.
-7. **SQL dialect baseline** [M2]. Which PostgreSQL version's semantics do we
+4. **Default page size** [M1]. Proposed 4 KiB, configurable at creation.
+5. **SQL dialect baseline** [M2]. Which PostgreSQL version's semantics do we
    follow where they differ (e.g. integer division, NULL ordering, string
    comparison and collation)? Is collation support (ICU) in scope, given it
    would add a large dependency?
-8. **Default synchronous level** [M2]. Proposed `full` as default (safe),
+6. **Default synchronous level** [M2]. Proposed `full` as default (safe),
    with `normal` available; benchmarks report both.
-9. **Connection string format** [M3]. Proposed URI style
+7. **Connection string format** [M3]. Proposed URI style
    (`file:path?modules=rel,vector&synchronous=normal`), mirroring SQLite URIs.
-10. **Minimum Zig version policy** [M4]. Zig is pre-1.0 and breaks APIs every
-    release. Proposed: pin one Zig version; upgrade in dedicated PRs.
-11. **Benchmark machine** [M5]. GitHub-hosted runners are noisy. Do we have
-    a dedicated machine for published numbers, with CI runners used only for
-    regression trends?
-12. **Benchmark “win” threshold** [M5]. What margin counts as beating SQLite
-    (e.g. ≥ 10% on throughput and not worse p99)? Which SQLite version and
-    compile options are the baseline?
-13. **sqlite-compat file support** [M8]. Is read-only import enough for v0.1,
-    or is read-write of SQLite files required?
-14. **Branding and package names** [M4]. Crate names `zite`/`zite-sys` on
-    crates.io, header `zite.h`; are those names available and approved?
-15. **Repository visibility and release cadence**. The repo is public now;
-    when do we tag v0.0.x pre-releases?
+8. **Minimum Zig version policy** [M4]. Zig is pre-1.0 and breaks APIs every
+   release. Proposed: pin one Zig version; upgrade in dedicated PRs.
+9. **Benchmark machine** [M5]. GitHub-hosted runners are noisy. Do we have
+   a dedicated machine for published numbers, with CI runners used only for
+   regression trends?
+10. **Benchmark “win” threshold** [M5]. What margin counts as beating SQLite
+   (e.g. ≥ 10% on throughput and not worse p99)? Which SQLite version and
+   compile options are the baseline?
+11. **sqlite-compat file support** [M8]. Is read-only import enough for v0.1,
+   or is read-write of SQLite files required?
+12. **Branding and package names** [M4]. Crate names `zite`/`zite-sys` on
+   crates.io, header `zite.h`; are those names available and approved?
+13. **Repository visibility and release cadence**. The repo is public now;
+   when do we tag v0.0.x pre-releases?
+
+## Decisions
+
+| Date | Decision | Notes |
+| --- | --- | --- |
+| 2026-12-12 | License: MIT | Confirmed by the owner on PR #1. |
+| 2026-12-12 | Concurrency: single writer, many snapshot readers over a shared WAL | Confirmed by the owner on PR #1. Row-level MVCC with concurrent writers stays possible later behind the same storage API. |
 
 ## Risks
 

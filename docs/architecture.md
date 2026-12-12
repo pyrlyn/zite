@@ -92,9 +92,10 @@ Non-goals (for v0.x):
 - All storage engines share one pager and one WAL, so a single transaction
   can span tables in different engines atomically.
 
-### Concurrency and transactions — **Proposed: single writer, many readers**
+### Concurrency and transactions — single writer, many readers
 
-Zite starts with a single-writer / multi-reader model with snapshot reads:
+Zite uses a single-writer / multi-reader model with snapshot reads
+(decided 2026-12-12; see the plan's *Decisions* table):
 
 - At most one write transaction is active per database at a time (a
   process-level lock plus a file lock for multi-process access).
