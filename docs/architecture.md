@@ -219,7 +219,7 @@ never decompresses. The page flags byte, reserved today, marks compressed
 pages. Unit of compression, checksum order and schedule are open questions
 in the plan (*Compression module*).
 
-## Storage layer choice — Proposed
+## Storage layer choice — Decided
 
 The plan's storage engine study compares two options before M2 builds on
 the storage layer: LMDB as the storage layer (it would replace the pager,
@@ -227,8 +227,10 @@ WAL and page format above, with every engine as a named database in one
 LMDB environment), or a Zite engine that matches LMDB's features (cursors,
 nested transactions, snapshot readers, named databases, dupsort, range
 scans, hot copy). The faster option with the lower resource use wins, on
-benchmarks of at least 2 GB and 10 M to 50 M keys. Until the decision, the
-design described in this document (pager + WAL) is the working default.
+benchmarks of at least 2 GB and 10 M to 50 M keys. Decided 2026-12-12 (see
+the plan's *Decisions*): the LMDB Engine is the primary engine and the ZID
+Engine, built on the pager + WAL described in this document, is the
+fallback, behind one interface ([storage.md](storage.md)).
 
 ## SQLite compatibility
 
