@@ -15,6 +15,10 @@ run = "zig build"
 description = "Run all Zig unit tests"
 run = "zig build test --summary all"
 
+[tasks.fuzz]
+description = "Run Zig's integrated fuzzer over every fuzz test for a bounded number of runs"
+run = "zig build test --fuzz=50000"
+
 [tasks."fmt"]
 description = "Format Zig and CUE sources in place"
 run = ["zig fmt build.zig build.zig.zon src", "cue fmt ./ci/cue"]
