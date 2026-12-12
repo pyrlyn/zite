@@ -69,8 +69,14 @@ pub const Config = struct {
     /// Create the database if the file does not exist.
     create: bool = true,
     durability: Durability = .full,
-    /// LMDB only: maximum database size.
+    /// LMDB: maximum database size. ZID: address space reserved for
+    /// memory-mapped reads (the file may grow past it; later pages are read
+    /// through the cache).
     map_size: usize = default_map_size,
+    /// ZID only: read transactions read clean pages straight from a
+    /// read-only memory map of the main file instead of copying them into
+    /// the page cache.
+    mmap_reads: bool = true,
     /// ZID only: page size for a new database.
     page_size: u32 = default_page_size,
     /// ZID only: page cache size in pages.

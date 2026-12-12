@@ -33,6 +33,18 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// A read-only shared memory map of a file. The map may be larger than the
+/// file; touching bytes past the end of the file faults, so callers only
+/// read ranges they know the file covers. Writes through `File.writeAt`
+/// are visible through the map (unified buffer cache on macOS and Linux).
+pub const Mapping = struct {
+    bytes: []align(std.heap.page_size_min) const u8,
+
+    pub fn unmap(self: Mapping) void {
+        std.posix.munmap(self.bytes);
+    }
+};
+
 /// Interface for a random-access file. Cheap to copy: a pointer plus a
 /// vtable.
 pub const File = struct {
@@ -51,7 +63,16 @@ pub const File = struct {
         length: *const fn (ptr: *anyopaque) Error!u64,
         /// Truncates or zero-extends the file to `new_length` bytes.
         setLength: *const fn (ptr: *anyopaque, new_length: u64) Error!void,
+        /// Maps the first `length` bytes read-only, or returns null if
+        /// the file cannot be mapped (in-memory files, unsupported systems).
+        map: ?*const fn (ptr: *anyopaque, length: usize) ?Mapping = null,
     };
+
+    /// See `VTable.map`.
+    pub fn map(file: File, map_length: usize) ?Mapping {
+        const map_fn = file.vtable.map orelse return null;
+        return map_fn(file.ptr, map_length);
+    }
 
     pub fn readAt(file: File, buffer: []u8, offset: u64) Error!usize {
         return file.vtable.readAt(file.ptr, buffer, offset);
@@ -163,7 +184,15 @@ pub const OsFile = struct {
         .sync = sync,
         .length = length,
         .setLength = setLength,
+        .map = mapFile,
     };
+
+    fn mapFile(ptr: *anyopaque, map_length: usize) ?Mapping {
+        if (comptime builtin.os.tag == .windows) return null;
+        const self = fromPtr(ptr);
+        const bytes = std.posix.mmap(null, map_length, .{ .READ = true }, .{ .TYPE = .SHARED }, self.handle.handle, 0) catch return null;
+        return .{ .bytes = bytes };
+    }
 
     fn fromPtr(ptr: *anyopaque) *OsFile {
         return @ptrCast(@alignCast(ptr));

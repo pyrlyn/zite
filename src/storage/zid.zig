@@ -287,6 +287,7 @@ pub const Store = struct {
                 .full => .full,
             },
             .autocheckpoint_frames = config.autocheckpoint_frames,
+            .mmap_size = if (config.mmap_reads) config.map_size else 0,
         };
         if (created and try self.main.file().length() == 0) {
             self.pager = try Pager.create(config.allocator, self.main.file(), self.wal.file(), options);
@@ -398,7 +399,7 @@ pub const Txn = struct {
         var rightmost = true;
         var level: usize = 0;
         while (level + 1 < self.height) : (level += 1) {
-            var page = try self.pager().get(number);
+            var page = try self.fetch(number);
             defer page.release();
             if (page.pageType() != branch_page_type) return error.Corrupt;
             const p = page.payload();
@@ -413,8 +414,14 @@ pub const Txn = struct {
         return number;
     }
 
+    /// Read access to a page: through the memory map in read transactions,
+    /// through the cache (writable) in write transactions.
+    fn fetch(self: *Txn, number: PageNumber) !Page {
+        return if (self.write) self.pager().get(number) else self.pager().getReadOnly(number);
+    }
+
     fn getLeaf(self: *Txn, number: PageNumber) !Page {
-        var page = try self.pager().get(number);
+        var page = try self.fetch(number);
         if (page.pageType() != leaf_page_type) {
             page.release();
             return error.Corrupt;
@@ -671,7 +678,7 @@ pub const Cursor = struct {
         var number = start;
         var level = from;
         while (level + 1 < self.txn.height) : (level += 1) {
-            var page = try self.txn.pager().get(number);
+            var page = try self.txn.fetch(number);
             defer page.release();
             if (page.pageType() != branch_page_type) return error.Corrupt;
             const p = page.payload();
@@ -690,7 +697,7 @@ pub const Cursor = struct {
         var level: usize = self.txn.height - 1;
         while (level > 0) {
             level -= 1;
-            var page = try self.txn.pager().get(self.path.pages[level]);
+            var page = try self.txn.fetch(self.path.pages[level]);
             defer page.release();
             const p = page.payload();
             const index = self.path.indexes[level];
