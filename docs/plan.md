@@ -152,10 +152,13 @@ benchmark goals hold.
 
 ## Compression module (optional)
 
-Status: proposed, not scheduled. Owner decisions: open questions 18–20.
+Status: decided 2026-12-13 (see *Decisions*, open questions 18–20): values
+only, in one engine-neutral layer above the storage API; the value header
+and `src/compress/api.zig` are fixed in M3, the module is built after M5,
+and it is not part of v0.1.
 
 Why: smaller files, fewer bytes read and written (WAL, checkpoint,
-backups), and faster reads whenever decompressing a page is cheaper than
+backups), and faster reads whenever decompressing a value is cheaper than
 reading it from disk (cold caches, slow disks, data sets larger than RAM).
 It costs CPU on writes and on cache misses, and it helps little for small,
 random or already-compressed data, so it is off by default and measured
@@ -170,11 +173,15 @@ before any default changes.
     file.
   - **Table or collection**: `CREATE TABLE t (...) WITH (compression =
     'lz4')`; `ALTER TABLE ... SET (compression = ...)` applies to new writes
-    only.
-  - **Page (or value)**: every stored unit records whether it is compressed
-    and with which codec, so units written under different settings coexist
-    and changing a setting never forces a rewrite. The writer stores a unit
+    only (for tables whose values carry the value header; see open question
+    28).
+  - **Value**: every stored value records whether it is compressed and with
+    which codec, so values written under different settings coexist and
+    changing a setting never forces a rewrite. The writer stores a value
     raw when compression does not save a configurable minimum.
+- Only values are compressed. Keys never are: their byte order is the
+  index order, and the key limit (`max_key_len`, 511 bytes) applies to
+  the key as given.
 - Codecs: `none`, `lz4`, `zstd` (with a level). Codecs are pluggable: each
   one is a module with a numeric codec id that is part of the file format.
 
@@ -197,89 +204,107 @@ dst)`, where `dst` has the exact expected length and any mismatch or
 malformed input is an error, never a crash or an overrun. Zstd dictionaries
 (trained per table) are a later option.
 
-Dependencies: the pinned Zig 0.17.1 standard library has a Zstd decoder but
-no Zstd encoder and no LZ4, so the module would build the reference C
-libraries (LZ4: BSD-2-Clause; Zstd: BSD-3-Clause or GPLv2, used under BSD)
-from pinned sources through `build.zig.zon` (open question 20).
+Dependencies (open question 20): the pinned Zig 0.17.1 standard library has
+a Zstd decoder but no Zstd encoder and no LZ4, so the module builds the
+reference C libraries from pinned sources in `build.zig.zon`, the way the
+LMDB Engine builds LMDB 0.9.36. Unlike LMDB, which is compiled in by
+default (`-Dlmdb`, default true), both codecs are off by default, and they
+are declared as lazy dependencies so a default build does not fetch them.
 
-### Unit of compression
+1. **LZ4** first (BSD-2-Clause): small, fast, the default codec when
+   compression is turned on.
+2. **Zstd** second (BSD-3-Clause or GPLv2, used under BSD), as the pinned C
+   library for both directions. Zig's standard Zstd decoder replaces the C
+   decoder only if the benchmarks below show it is not slower.
 
-| Unit | Disk savings with today's fixed-size pages | Cost | Notes |
-| --- | --- | --- | --- |
-| Page (whole payload) | None, unless the file system supports hole punching or a page-mapping layer stores variable-size pages | Cheap per page, but real savings need the mapping layer | The page cache holds uncompressed pages |
-| Record or value (inline in a leaf, above a size threshold) | Yes: more cells fit in a page | CPU per value; poor ratio on small rows without dictionaries | Also possible under LMDB (option A below) |
-| Large values (overflow chains) | Yes: fewer overflow pages | Each value compressed once, before it is split into pages | Biggest win for text, JSON and blobs; simplest to build |
+### Where compression runs
 
-Proposal (open question 18): start with large values and inline values
-above a threshold; research page-level compression only if benchmarks show
-it pays for a page-mapping layer (or for hole punching on the supported
-platforms).
+One layer between the engines that own tables (storage-rel, later
+storage-vector and storage-graph) and the storage API (`Store`, `Txn` and
+`Cursor` in `src/storage/api.zig`):
 
-### Page format
+- On write, the layer compresses the value and adds the value header, then
+  calls `Txn.put`. On read, `Txn.get` and the cursor calls return the stored
+  bytes, and the layer checks and decompresses them before handing them up.
+- The storage engines never see a codec. The layer works the same over the
+  LMDB Engine and the ZID Engine, and neither the ZID page format nor the
+  LMDB file changes.
+- Size limits apply to the stored bytes. On ZID, which has no overflow
+  pages yet, a compressed value must fit `zid.maxEntrySize` with its header
+  (`docs/storage.md`, *Limitations*); on LMDB values are limited only by the
+  map size.
 
-The page header's flags byte (offset 5) is reserved and always written as 0
-today (`src/pager/format.zig:14` and `:97`, added by the `m1/pager` PR).
-Proposed use:
+Page-level compression is dropped from the plan. The LMDB Engine, the
+primary store, has no Zite pages and no page flags to mark a compressed
+page, and on the ZID Engine it would save disk space only with a
+page-mapping layer for variable-size pages or with hole punching.
 
-- bit 0: the page holds compressed data (its whole payload for page-level
-  compression, some of its values for value-level compression);
-- bits 1–3: codec id (0 = none);
-- bits 4–7: reserved, 0;
-- page-level compression only: the reserved bytes 6–7 hold the stored
-  payload length (it fits: the payload is under 64 KiB at the largest page
-  size).
+### Value header
 
-The page header itself (checksum, type, page number, LSN) is never
-compressed, so recovery, checkpoint and the integrity check can read it
-without a codec. Value-level compression also marks each compressed value
-in its cell header. Using the flags changes the meaning of format-1 files,
-so it lands with a format version bump (there is no compatibility promise
-before v1.0) and a required-module record.
+Every value of a table with compression carries a short header, written
+before the stored bytes:
+
+| Field | Proposed size | Meaning |
+| --- | --- | --- |
+| Codec id | 1 byte | 0 = stored raw, then one id per codec (`lz4`, `zstd`) |
+| Original length | 4 bytes | Length after decompression; the decoder must produce exactly this many bytes (values stay under the 1 GiB limit of open question 23) |
+| CRC-32C | 4 bytes | Over the stored bytes after the header, that is after compression |
+
+The exact layout, byte order and any version bits are fixed in M3 with
+`src/compress/api.zig`, before any file with compressed values exists. The
+page header's flags byte (offset 5) stays reserved, as in
+`docs/storage-format.md`: value-level compression does not use it.
 
 ### Checksums
 
-Proposed (open question 19): the CRC-32C covers the bytes as stored, that
-is after compression. Corruption is then caught before any decompressor
-sees the data (a decoder is attack surface for damaged or hostile files),
-the integrity check and backups can verify pages without the codec, and WAL
-frames are checked the same way. Zstd's own content checksum is turned off
-as redundant. Decoders still check the decompressed length and get fuzz
-targets.
+Decided (open question 19): the CRC-32C in the value header covers the
+bytes as stored, that is after compression. Corruption is then caught
+before any decompressor sees the data (a decoder is attack surface for
+damaged or hostile files), and the integrity check and backups can verify
+values without the codec. LMDB 0.9 has no checksums of its own, so on the
+LMDB Engine this is the only check on that data; on the ZID Engine the page
+CRC-32C also covers the page that holds the value. Zstd's own content
+checksum is turned off as redundant. Decoders still check the decompressed
+length and get fuzz targets.
 
 ### WAL, LSN and recovery
 
-- The page cache holds uncompressed pages. A dirty page is compressed when
-  it is sealed for the WAL, so WAL frames carry the stored (compressed)
-  image: fewer bytes appended and fsynced per commit.
+- Values are compressed before `Txn.put`, so the ZID Engine's WAL frames
+  already carry compressed values: fewer bytes appended and fsynced per
+  commit.
 - Recovery and checkpoint copy frames byte for byte and never decompress.
-  The LSN lives in the uncompressed header, so ordering does not change.
-- Alternative: keep WAL frames raw and compress only at checkpoint. That
-  takes compression off the commit path but makes the WAL larger.
-  Benchmarks decide (open question 19).
+  The LSN lives in the uncompressed page header, so ordering does not
+  change. The LMDB Engine has no WAL.
+- Compressing only at checkpoint is dropped: it needs page-level
+  compression, and with value-level compression the WAL already holds the
+  stored bytes.
 - Encryption, if it is ever added, runs after compression.
 
 ### Benchmarks
 
 Codecs `none`, `lz4`, and `zstd` at levels 1, 3 and 9, on JSON or text-like
-rows, numeric rows, random (incompressible) bytes and float vectors.
+rows, numeric rows, random (incompressible) bytes and float vectors, over
+both the LMDB Engine and the ZID Engine.
 
 | Metric | How |
 | --- | --- |
-| Compression ratio | Logical bytes / file bytes; WAL bytes per commit |
+| Compression ratio | Logical bytes / file bytes; WAL bytes per commit (ZID) |
 | CPU | User + system time per operation; ns per byte to compress and to decompress |
 | Read latency | p50/p99 with a warm and with a cold cache |
 | Write cost | Throughput and commit latency p50/p99 |
 | File size | After load and after updates |
+| Zstd decoder | Zig's standard decoder against the C library, ns per byte on the same frames (open question 20) |
 
 They run in the M5 harness at the scale defined for the storage engine
 study below.
 
 ### Milestones
 
-Interface and format hooks are designed in M3, with the module system. The
-implementation is an optional module after M5, so it is measured from the
-first day, and in M9 at the latest. The engine choice limits the scope:
-under LMDB (option A below) only value-level compression is possible.
+M3, with the module system: the value header and `src/compress/api.zig`
+are fixed, so later work does not break the file format. After M5: the
+module is built as an optional module, LZ4 first and Zstd second, and
+measured from the first day. It is not part of v0.1 and not in the v0.1
+exit criteria.
 
 ## Storage engine: LMDB or a Zite engine
 
@@ -623,13 +648,18 @@ Resolved questions move to *Decisions* below.
 18. **Compression unit and schedule** [M3]. Proposed: large and inline
    values first; page-level compression only if benchmarks justify a
    page-mapping layer; interface in M3, implementation after M5. Is
-   compression in scope for v0.1 at all?
+   compression in scope for v0.1 at all? Resolved 2026-12-13: values only,
+   in one layer above the storage API; page-level compression dropped; not
+   in v0.1. See *Decisions*.
 19. **Checksums and WAL with compression** [M3]. Proposed: CRC-32C over the
    stored (compressed) bytes; WAL frames carry compressed images; compare
-   with compress-at-checkpoint in benchmarks.
+   with compress-at-checkpoint in benchmarks. Resolved 2026-12-13: CRC-32C
+   over the stored bytes, in the value header; compress-at-checkpoint
+   dropped. See *Decisions*.
 20. **Codec dependencies** [M3]. Proposed: LZ4 and Zstd C sources pinned in
    `build.zig.zon`, both off by default; Zig's standard Zstd decoder only if
-   it matches the C library's speed.
+   it matches the C library's speed. Resolved 2026-12-13: LZ4 first, Zstd
+   second; Zig's Zstd decoder only if it is not slower. See *Decisions*.
 21. **Encryption at rest** [M3]. Proposed: a non-goal for v0.1; reserve
    per-page bytes now so a module can add it later without a format break.
 22. **Format migration and feature flags** [M3]. Proposed: dump and restore
@@ -651,6 +681,13 @@ Resolved questions move to *Decisions* below.
    library itself prints nothing.
 27. **Integrity check surface** [M4]. Proposed: quick and full modes, run
    online on a snapshot, available from the driver, the C ABI and SQL.
+28. **Value header on tables without compression** [M3]. Proposed: a table
+   carries the value header on every value from its creation whenever a
+   database or table compression setting exists, and the catalog records
+   that; `ALTER TABLE ... SET (compression = ...)` on a table without
+   headers rewrites the table, like `VACUUM`. The alternative is a header on
+   every value of every table, which costs about 9 bytes per value even
+   when compression is never used, but gives LMDB tables a value checksum.
 
 ## Decisions
 
@@ -659,6 +696,7 @@ Resolved questions move to *Decisions* below.
 | 2026-12-12 | License: MIT | Confirmed by the owner on PR #1. |
 | 2026-12-12 | Storage: LMDB Engine is the primary key-value store; the ZID Engine (own B+tree over the pager and WAL) is the fallback, behind one interface | Owner decision after the LMDB vs own-engine study. LMDB 0.9.36 is the only new dependency. Benchmarks in bench/results. |
 | 2026-12-12 | Concurrency: single writer, many snapshot readers over a shared WAL | Confirmed by the owner on PR #1. Row-level MVCC with concurrent writers stays possible later behind the same storage API. |
+| 2026-12-13 | Compression: values only, in one engine-neutral layer above `Store`/`Txn`, with a value header (codec id, original length, CRC-32C over the stored bytes); page-level compression dropped; LZ4 first, Zstd second | Owner decision on open questions 18–20. The value header and `src/compress/api.zig` are fixed in M3; the module is built after M5 and is not in v0.1. Codecs are pinned C sources in `build.zig.zon`, off by default; Zig's standard Zstd decoder only if benchmarks show it is not slower. |
 
 ## Risks
 
