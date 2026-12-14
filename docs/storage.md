@@ -124,6 +124,15 @@ cursors on an empty store, fresh-cursor `next`/`prev`, seeks that hit,
 fall between keys or run past the end, deletes ahead of a cursor, draining
 a store while iterating, and twelve range bound shapes.
 
+ZID reopen and crash checks (in src/storage/zid.zig): a meta page with an
+unknown format version or magic, and a meta page garbled on disk, are
+refused on reopen with error.Corrupt; a log whose last frame is torn (a
+power loss during the last write, simulated by snapshotting the main file
+and the log before close checkpoints, then cutting the log's tail) reopens
+with every earlier commit, drops the torn transaction as a whole, accepts
+new writes and survives a second reopen. The pager-level power-loss
+scenarios with fault injection are in src/pager/recovery_test.zig.
+
 ## Limitations
 
 - ZID: no page merge on delete (empty leaves stay until rewritten), no
@@ -137,5 +146,7 @@ a store while iterating, and twelve range bound shapes.
   keep RSS at the 64 MiB cache, at a lower scan speed. Single process, single transaction
   at a time; snapshot readers concurrent with a writer are not wired yet.
 - LMDB: map size is fixed at open; values are limited only by the map.
+- ZID crash coverage at the storage level is one torn-log scenario on real
+  files; random fault injection runs only at the pager level (MemFile).
 - The interface has no named sub-databases, duplicate keys or nested
   transactions yet; compression is a separate optional module (plan).

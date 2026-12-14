@@ -219,7 +219,7 @@ fn mapError(err: anyerror) api.Error {
         error.DatabaseFull => error.MapFull,
         error.DatabaseLocked => error.DatabaseLocked,
         error.FileNotFound => error.FileNotFound,
-        error.ChecksumMismatch, error.MisdirectedPage, error.UnexpectedPageType, error.CorruptFreelist, error.CorruptHeader, error.NotADatabase, error.ShortRead => error.Corrupt,
+        error.Corrupt, error.ChecksumMismatch, error.MisdirectedPage, error.UnexpectedPageType, error.CorruptFreelist, error.CorruptHeader, error.NotADatabase, error.ShortRead => error.Corrupt,
         else => error.StorageFailure,
     };
 }
@@ -861,4 +861,164 @@ test "word-at-a-time order matches bytewise order" {
         .{ "abcdefgh1", "abcdefgh2" }, .{ "abc", "abcd" }, .{ "", "a" }, .{ "zzzzzzzzzz", "zzzzzzzzza" },
     };
     for (cases) |c| try std.testing.expectEqual(std.mem.order(u8, c[0], c[1]), order(c[0], c[1]));
+}
+
+// --- reopen and crash tests ----------------------------------------------
+
+const test_tmp_prefix = ".zig-cache/tmp/";
+const test_db_name = "/db";
+const test_path_len = 256;
+/// XORed into one payload byte to garble a page on disk.
+const garble_mask: u8 = 0xff;
+/// Bytes cut from the end of the log to tear its last frame, as a power
+/// loss during the last write would.
+const torn_tail_bytes = 100;
+
+const TestDb = struct {
+    tmp: std.testing.TmpDir,
+    path_buf: [test_path_len]u8 = undefined,
+    path_len: usize = 0,
+    wal_buf: [test_path_len]u8 = undefined,
+    wal_len: usize = 0,
+
+    fn init() TestDb {
+        var db: TestDb = .{ .tmp = std.testing.tmpDir(.{}) };
+        const written = std.fmt.bufPrint(&db.path_buf, test_tmp_prefix ++ "{s}" ++ test_db_name ++ "\x00", .{&db.tmp.sub_path}) catch unreachable;
+        db.path_len = written.len - 1;
+        const wal_written = std.fmt.bufPrint(&db.wal_buf, "{s}" ++ wal_suffix, .{db.path_buf[0..db.path_len]}) catch unreachable;
+        db.wal_len = wal_written.len;
+        return db;
+    }
+
+    fn deinit(self: *TestDb) void {
+        self.tmp.cleanup();
+    }
+
+    fn dbPath(self: *const TestDb) [:0]const u8 {
+        return self.path_buf[0..self.path_len :0];
+    }
+
+    fn walPath(self: *const TestDb) []const u8 {
+        return self.wal_buf[0..self.wal_len];
+    }
+
+    fn open(self: *const TestDb) api.Error!*Store {
+        return Store.open(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+            .path = self.dbPath(),
+            .engine = .zid,
+            .durability = .full,
+            .mmap_reads = false,
+        });
+    }
+};
+
+/// Reads a whole file without taking the database lock (the store may hold it).
+fn readWholeFile(sub_path: []const u8) ![]u8 {
+    var file = try vfs.OsFile.open(std.testing.io, std.Io.Dir.cwd(), sub_path, .{ .mode = .open_existing, .lock = false });
+    defer file.close();
+    const len: usize = @intCast(try file.file().length());
+    const bytes = try std.testing.allocator.alloc(u8, len);
+    errdefer std.testing.allocator.free(bytes);
+    try file.file().readExactAt(bytes, 0);
+    return bytes;
+}
+
+/// Replaces a whole file's contents.
+fn writeWholeFile(sub_path: []const u8, bytes: []const u8) !void {
+    var file = try vfs.OsFile.open(std.testing.io, std.Io.Dir.cwd(), sub_path, .{ .mode = .open_existing, .lock = false });
+    defer file.close();
+    try file.file().setLength(bytes.len);
+    try file.file().writeAt(bytes, 0);
+}
+
+test "reopen refuses a meta page with an unknown version" {
+    var db = TestDb.init();
+    defer db.deinit();
+    {
+        const store = try db.open();
+        defer store.close();
+        var meta = try store.pager.get(meta_page);
+        wr32(meta.payload(), meta_version_offset, meta_version + 1);
+        meta.markDirty();
+        meta.release();
+        try store.pager.commit();
+    }
+    try std.testing.expectError(error.Corrupt, db.open());
+}
+
+test "reopen refuses a meta page with an unknown magic" {
+    var db = TestDb.init();
+    defer db.deinit();
+    {
+        const store = try db.open();
+        defer store.close();
+        var meta = try store.pager.get(meta_page);
+        wr32(meta.payload(), meta_magic_offset, ~meta_magic);
+        meta.markDirty();
+        meta.release();
+        try store.pager.commit();
+    }
+    try std.testing.expectError(error.Corrupt, db.open());
+}
+
+test "reopen refuses a garbled meta page" {
+    var db = TestDb.init();
+    defer db.deinit();
+    var page_size: usize = 0;
+    {
+        const store = try db.open();
+        page_size = store.pager.pageSize();
+        store.close();
+    }
+    const bytes = try readWholeFile(db.dbPath());
+    defer std.testing.allocator.free(bytes);
+    bytes[meta_page * page_size + format.PageHeader.size] ^= garble_mask;
+    try writeWholeFile(db.dbPath(), bytes);
+    try std.testing.expectError(error.Corrupt, db.open());
+}
+
+test "a torn log tail after a crash keeps every earlier commit" {
+    var db = TestDb.init();
+    defer db.deinit();
+    var main_snapshot: []u8 = &.{};
+    var wal_snapshot: []u8 = &.{};
+    defer std.testing.allocator.free(main_snapshot);
+    defer std.testing.allocator.free(wal_snapshot);
+    {
+        const store = try db.open();
+        defer store.close();
+        var txn = try store.begin(.write);
+        try txn.put("first", "1");
+        try txn.commit();
+        txn = try store.begin(.write);
+        try txn.put("second", "2");
+        try txn.commit();
+        // A crash now: the files as they are, before close checkpoints the log.
+        main_snapshot = try readWholeFile(db.dbPath());
+        wal_snapshot = try readWholeFile(db.walPath());
+    }
+    try std.testing.expect(wal_snapshot.len > torn_tail_bytes);
+    try writeWholeFile(db.dbPath(), main_snapshot);
+    try writeWholeFile(db.walPath(), wal_snapshot[0 .. wal_snapshot.len - torn_tail_bytes]);
+    {
+        const store = try db.open();
+        defer store.close();
+        var txn = try store.begin(.read);
+        try std.testing.expectEqualStrings("1", (try txn.get("first")).?);
+        // The second transaction's commit frame was torn: it is gone as a whole.
+        try std.testing.expectEqual(null, try txn.get("second"));
+        txn.abort();
+        txn = try store.begin(.write);
+        try txn.put("third", "3");
+        try txn.commit();
+    }
+    const store = try db.open();
+    defer store.close();
+    var txn = try store.begin(.read);
+    defer txn.abort();
+    try std.testing.expectEqualStrings("1", (try txn.get("first")).?);
+    try std.testing.expectEqual(null, try txn.get("second"));
+    try std.testing.expectEqualStrings("3", (try txn.get("third")).?);
 }
