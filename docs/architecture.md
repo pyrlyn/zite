@@ -209,17 +209,20 @@ A database file records which modules its tables need; opening it without
 them fails with an error naming the missing module, rather than corrupting
 data.
 
-### Compression module — Proposed
+### Compression module — Decided
 
 An optional module, off by default, with pluggable codecs (`none`, `lz4`,
-`zstd`) chosen per database and per table, and recorded per page or value
-so mixed settings coexist. It follows the three steps above: compiled in
-with a build option, enabled at open time, and recorded in the file as a
-required module. Page headers stay uncompressed; checksums cover the
-stored (compressed) bytes; WAL frames carry the stored image, so recovery
-never decompresses. The page flags byte, reserved today, marks compressed
-pages. Unit of compression, checksum order and schedule are open questions
-in the plan (*Compression module*).
+`zstd`) chosen per database and per table, and recorded per value so mixed
+settings coexist. It follows the three steps above: compiled in with a
+build option, enabled at open time, and recorded in the file as a required
+module. Only values are compressed, in one layer above the storage API
+(`Store`/`Txn`), so it works the same on the LMDB Engine and the ZID
+Engine and changes neither format. Each compressed value carries a short
+header (codec id, original length, CRC-32C over the stored bytes); the ZID
+WAL already holds the stored bytes, so recovery never decompresses. There
+is no page-level compression, and the page flags byte stays reserved. The
+header and interface are fixed in M3 and the module is built after M5; see
+the plan (*Compression module*).
 
 ## Storage layer choice — Decided
 
