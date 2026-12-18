@@ -285,6 +285,7 @@ pub const Range = struct {
 };
 
 test {
+    if (lmdb_enabled) _ = lmdb;
     _ = zid;
     _ = @import("conformance_test.zig");
 }
