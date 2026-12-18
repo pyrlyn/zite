@@ -1,3 +1,10 @@
+---
+title: Storage format, file layer, pager and WAL
+tags:
+  - zite
+  - spec
+---
+
 # Storage format, file layer, pager and WAL
 
 Status: M1. `m1/pager` (merged) added the file layer, page format, cache and
