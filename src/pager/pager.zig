@@ -210,6 +210,7 @@ pub const Pager = struct {
         errdefer allocator.free(scratch);
         var mapping: ?vfs.Mapping = null;
         var mapped_pages: PageNumber = 0;
+        errdefer if (mapping) |m| m.unmap();
         if (options.mmap_size >= header.page_size) {
             mapping = file.map(options.mmap_size);
             if (mapping != null) mapped_pages = mappedPageCount(try file.length(), options.mmap_size, header.page_size);
@@ -446,6 +447,7 @@ pub const Pager = struct {
     /// the main file, syncs it, and empties the log. Fails with
     /// `error.TransactionActive` if there are uncommitted changes.
     pub fn checkpoint(self: *Pager) Error!void {
+        if (self.cache.pinnedCount() != 0) return error.PagePinned;
         if (self.hasChanges()) return error.TransactionActive;
         if (self.wal.committed_frames == 0) return;
         const sync_files = self.synchronous != .off;
@@ -1263,4 +1265,18 @@ test "read-only pages come from the memory map, and the log still wins" {
     try evictCache(&pager);
     try db.file().writeAt(&.{0xee}, @as(u64, number) * small_page_size + format.PageHeader.size);
     try testing.expectError(error.ChecksumMismatch, pager.getReadOnly(number));
+}
+
+test "checkpoint refuses to run while a page is pinned" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(.{ .page_size = small_page_size, .cache_pages = cache_mod.min_capacity, .autocheckpoint_frames = 0 });
+    defer pager.deinit();
+
+    const number = try allocateWithPattern(&pager, 7);
+    try pager.commit();
+
+    var pinned = try pager.get(number);
+    defer pinned.release();
+    try testing.expectError(error.PagePinned, pager.checkpoint());
 }

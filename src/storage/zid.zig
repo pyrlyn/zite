@@ -219,7 +219,7 @@ fn mapError(err: anyerror) api.Error {
         error.DatabaseFull => error.MapFull,
         error.DatabaseLocked => error.DatabaseLocked,
         error.FileNotFound => error.FileNotFound,
-        error.Corrupt, error.ChecksumMismatch, error.MisdirectedPage, error.UnexpectedPageType, error.CorruptFreelist, error.CorruptHeader, error.NotADatabase, error.ShortRead => error.Corrupt,
+        error.Corrupt, error.ChecksumMismatch, error.MisdirectedPage, error.UnexpectedPageType, error.CorruptFreelist, error.CorruptHeader, error.NotADatabase, error.ShortRead, error.PageOutOfRange, error.InvalidPageSize => error.Corrupt,
         else => error.StorageFailure,
     };
 }
@@ -280,7 +280,7 @@ pub const Store = struct {
         };
         const options: pager_mod.Options = .{
             .page_size = config.page_size,
-            .cache_pages = if (config.cache_pages != 0) config.cache_pages else @intCast(api.default_cache_bytes / config.page_size),
+            .cache_pages = if (config.cache_pages != 0) config.cache_pages else if (format.isValidPageSize(config.page_size)) @intCast(api.default_cache_bytes / config.page_size) else 0,
             .synchronous = switch (config.durability) {
                 .off => .off,
                 .normal => .normal,
@@ -292,17 +292,19 @@ pub const Store = struct {
         if (created and try self.main.file().length() == 0) {
             self.pager = try Pager.create(config.allocator, self.main.file(), self.wal.file(), options);
             errdefer self.pager.deinit();
-            var meta = try self.pager.allocate(meta_page_type);
-            std.debug.assert(meta.number == meta_page);
-            var leaf = try self.pager.allocate(leaf_page_type);
-            initNode(leaf.payload());
-            self.root = leaf.number;
-            self.height = 1;
-            leaf.release();
-            const m = meta.payload();
-            wr32(m, meta_magic_offset, meta_magic);
-            wr32(m, meta_version_offset, meta_version);
-            meta.release();
+            {
+                var meta = try self.pager.allocate(meta_page_type);
+                defer meta.release();
+                std.debug.assert(meta.number == meta_page);
+                var leaf = try self.pager.allocate(leaf_page_type);
+                defer leaf.release();
+                initNode(leaf.payload());
+                self.root = leaf.number;
+                self.height = 1;
+                const m = meta.payload();
+                wr32(m, meta_magic_offset, meta_magic);
+                wr32(m, meta_version_offset, meta_version);
+            }
             try self.writeMeta(self.root, self.height, 0);
             try self.pager.commit();
         } else {
@@ -316,7 +318,7 @@ pub const Store = struct {
             self.root = rd32(m, meta_root_offset);
             self.height = rd32(m, meta_height_offset);
             self.count = std.mem.readInt(u64, m[meta_count_offset..][0..8], .little);
-            if (self.height == 0 or self.height > max_height) return error.Corrupt;
+            if (self.height == 0 or self.height > max_height or self.root <= meta_page or self.root >= self.pager.pageCount()) return error.Corrupt;
         }
         self.max_entry = maxEntrySize(self.pager.pageSize());
         return self;
@@ -457,66 +459,71 @@ pub const Txn = struct {
         self.release();
         self.version += 1;
         var path: Path = .{};
-        var leaf = try self.getLeaf(try self.descend(key, &path));
-        defer leaf.release();
-        const p = leaf.payload();
-        const bound = leafLowerBound(p, key);
-        if (bound.found) {
-            const old = leafValue(p, bound.index);
-            if (old.len == value.len) {
-                @memcpy(@constCast(old), value);
-                leaf.markDirty();
+        const level = self.height - 1;
+        var sep_buf: [api.max_key_len]u8 = undefined;
+        var sep_len: usize = 0;
+        const right_number: PageNumber = blk: {
+            var leaf = try self.getLeaf(try self.descend(key, &path));
+            defer leaf.release();
+            const p = leaf.payload();
+            const bound = leafLowerBound(p, key);
+            if (bound.found) {
+                const old = leafValue(p, bound.index);
+                if (old.len == value.len) {
+                    @memcpy(@constCast(old), value);
+                    leaf.markDirty();
+                    return;
+                }
+                removeCell(p, bound.index, leafCellLen(p, bound.index));
+            } else {
+                self.count += 1;
+            }
+            leaf.markDirty();
+            const need = leaf_cell_header + key.len + value.len + slot_size;
+            if (makeRoom(p, need, self.scratch, true)) {
+                leafInsert(p, bound.index, key, value);
                 return;
             }
-            removeCell(p, bound.index, leafCellLen(p, bound.index));
-        } else {
-            self.count += 1;
-        }
-        leaf.markDirty();
-        const need = leaf_cell_header + key.len + value.len + slot_size;
-        if (makeRoom(p, need, self.scratch, true)) {
-            leafInsert(p, bound.index, key, value);
-            return;
-        }
-        // Split the leaf.
-        const t = self.scratch[0..p.len];
-        compact(p, t, true); // drop dead cells so sizes below are exact
-        @memcpy(t, p);
-        const n = cellCount(t);
-        const i = bound.index;
-        const level = self.height - 1;
-        var split: usize = n;
-        if (!(i == n and path.rightmost[level])) {
-            var total: usize = leaf_cell_header + key.len + value.len + slot_size;
-            for (0..n) |j| total += leafCellLen(t, j) + slot_size;
-            var acc: usize = 0;
-            var j: usize = 0;
-            while (j <= n) : (j += 1) {
-                const size = slot_size + if (j == i) leaf_cell_header + key.len + value.len else leafCellLen(t, if (j < i) j else j - 1);
-                if (acc + size > total / 2 and j > 0) break;
-                acc += size;
+            // Split the leaf.
+            const t = self.scratch[0..p.len];
+            compact(p, t, true); // drop dead cells so sizes below are exact
+            @memcpy(t, p);
+            const n = cellCount(t);
+            const i = bound.index;
+            var split: usize = n;
+            if (!(i == n and path.rightmost[level])) {
+                var total: usize = leaf_cell_header + key.len + value.len + slot_size;
+                for (0..n) |j| total += leafCellLen(t, j) + slot_size;
+                var acc: usize = 0;
+                var j: usize = 0;
+                while (j <= n) : (j += 1) {
+                    const size = slot_size + if (j == i) leaf_cell_header + key.len + value.len else leafCellLen(t, if (j < i) j else j - 1);
+                    if (acc + size > total / 2 and j > 0) break;
+                    acc += size;
+                }
+                split = @max(@min(j, n), 1);
             }
-            split = @max(@min(j, n), 1);
-        }
-        var right = try self.pager().allocate(leaf_page_type);
-        defer right.release();
-        const r = right.payload();
-        initNode(p);
-        initNode(r);
-        for (0..n + 1) |j| {
-            const dst = if (j < split) p else r;
-            if (j == i) {
-                leafInsert(dst, cellCount(dst), key, value);
-            } else {
-                const s = if (j < i) j else j - 1;
-                leafInsert(dst, cellCount(dst), leafKey(t, s), leafValue(t, s));
+            var right = try self.pager().allocate(leaf_page_type);
+            defer right.release();
+            const r = right.payload();
+            initNode(p);
+            initNode(r);
+            for (0..n + 1) |j| {
+                const dst = if (j < split) p else r;
+                if (j == i) {
+                    leafInsert(dst, cellCount(dst), key, value);
+                } else {
+                    const s = if (j < i) j else j - 1;
+                    leafInsert(dst, cellCount(dst), leafKey(t, s), leafValue(t, s));
+                }
             }
-        }
-        right.markDirty();
-        var sep_buf: [api.max_key_len]u8 = undefined;
-        const first_key = leafKey(r, 0);
-        @memcpy(sep_buf[0..first_key.len], first_key);
-        try self.insertParent(&path, @as(isize, @intCast(level)) - 1, sep_buf[0..first_key.len], right.number);
+            right.markDirty();
+            const first_key = leafKey(r, 0);
+            @memcpy(sep_buf[0..first_key.len], first_key);
+            sep_len = first_key.len;
+            break :blk right.number;
+        };
+        try self.insertParent(&path, @as(isize, @intCast(level)) - 1, sep_buf[0..sep_len], right_number);
     }
 
     fn insertParent(self: *Txn, path: *const Path, level: isize, sep: []const u8, child: PageNumber) !void {
@@ -534,52 +541,68 @@ pub const Txn = struct {
             return;
         }
         const lv: usize = @intCast(level);
-        var page = try self.pager().get(path.pages[lv]);
-        defer page.release();
-        const p = page.payload();
-        const index = path.indexes[lv];
-        page.markDirty();
-        if (makeRoom(p, branch_cell_header + sep.len + slot_size, self.scratch, false)) {
-            branchInsert(p, index, sep, child);
-            return;
-        }
-        const t = self.scratch[0..p.len];
-        compact(p, t, false);
-        @memcpy(t, p);
-        const n = cellCount(t);
-        const split: usize = if (index == n and path.rightmost[lv]) n else (n + 1) / 2;
-        var right = try self.pager().allocate(branch_page_type);
-        defer right.release();
-        const r = right.payload();
-        const leftmost = rd32(t, child_offset);
-        initNode(p);
-        initNode(r);
-        wr32(p, child_offset, leftmost);
         var promoted_buf: [api.max_key_len]u8 = undefined;
         var promoted_len: usize = 0;
-        for (0..n + 1) |j| {
-            var key: []const u8 = undefined;
-            var ch: PageNumber = undefined;
-            if (j == index) {
-                key = sep;
-                ch = child;
-            } else {
-                const s = if (j < index) j else j - 1;
-                key = branchKey(t, s);
-                ch = branchCellChild(t, s);
+        const right_number: PageNumber = blk: {
+            var page = try self.pager().get(path.pages[lv]);
+            defer page.release();
+            const p = page.payload();
+            const index = path.indexes[lv];
+            page.markDirty();
+            if (makeRoom(p, branch_cell_header + sep.len + slot_size, self.scratch, false)) {
+                branchInsert(p, index, sep, child);
+                return;
             }
-            if (j < split) {
-                branchInsert(p, cellCount(p), key, ch);
-            } else if (j == split) {
-                @memcpy(promoted_buf[0..key.len], key);
-                promoted_len = key.len;
-                wr32(r, child_offset, ch);
-            } else {
-                branchInsert(r, cellCount(r), key, ch);
+            const t = self.scratch[0..p.len];
+            compact(p, t, false);
+            @memcpy(t, p);
+            const n = cellCount(t);
+            var split: usize = n;
+            if (!(index == n and path.rightmost[lv])) {
+                var total: usize = branch_cell_header + sep.len + slot_size;
+                for (0..n) |j| total += branch_cell_header + branchKey(t, j).len + slot_size;
+                var acc: usize = 0;
+                var j: usize = 0;
+                while (j <= n) : (j += 1) {
+                    const key_len = if (j == index) sep.len else branchKey(t, if (j < index) j else j - 1).len;
+                    const size = branch_cell_header + key_len + slot_size;
+                    if (acc + size > total / 2 and j > 0) break;
+                    acc += size;
+                }
+                split = @max(@min(j, n), 1);
             }
-        }
-        right.markDirty();
-        try self.insertParent(path, level - 1, promoted_buf[0..promoted_len], right.number);
+            var right = try self.pager().allocate(branch_page_type);
+            defer right.release();
+            const r = right.payload();
+            const leftmost = rd32(t, child_offset);
+            initNode(p);
+            initNode(r);
+            wr32(p, child_offset, leftmost);
+            for (0..n + 1) |j| {
+                var key: []const u8 = undefined;
+                var ch: PageNumber = undefined;
+                if (j == index) {
+                    key = sep;
+                    ch = child;
+                } else {
+                    const s = if (j < index) j else j - 1;
+                    key = branchKey(t, s);
+                    ch = branchCellChild(t, s);
+                }
+                if (j < split) {
+                    branchInsert(p, cellCount(p), key, ch);
+                } else if (j == split) {
+                    @memcpy(promoted_buf[0..key.len], key);
+                    promoted_len = key.len;
+                    wr32(r, child_offset, ch);
+                } else {
+                    branchInsert(r, cellCount(r), key, ch);
+                }
+            }
+            right.markDirty();
+            break :blk right.number;
+        };
+        try self.insertParent(path, level - 1, promoted_buf[0..promoted_len], right_number);
     }
 
     pub fn delete(self: *Txn, key: []const u8) api.Error!bool {
@@ -666,6 +689,7 @@ pub const Cursor = struct {
     fn setLeaf(self: *Cursor, number: PageNumber) !void {
         if (self.leaf) |*page| page.release();
         self.leaf = null;
+        self.state = .done;
         self.leaf = try self.txn.getLeaf(number);
     }
 
@@ -1021,4 +1045,146 @@ test "a torn log tail after a crash keeps every earlier commit" {
     try std.testing.expectEqualStrings("1", (try txn.get("first")).?);
     try std.testing.expectEqual(null, try txn.get("second"));
     try std.testing.expectEqualStrings("3", (try txn.get("third")).?);
+}
+
+test "branch split handles mixed long and short keys without overflowing the page" {
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try Store.open(.{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .path = db.dbPath(),
+        .engine = .zid,
+        .durability = .off,
+        .page_size = format.min_page_size,
+        .cache_pages = 64,
+        .mmap_reads = false,
+    });
+    defer store.close();
+
+    var txn = try store.begin(.write);
+    var short_key: [4]u8 = undefined;
+    var short_val: [120]u8 = @splat('v');
+    for (0..60) |i| {
+        _ = std.fmt.bufPrint(&short_key, "z{d:0>3}", .{i}) catch unreachable;
+        try txn.put(&short_key, &short_val);
+    }
+    var long_key: [110]u8 = @splat('a');
+    for (0..25) |i| {
+        _ = std.fmt.bufPrint(long_key[1..5], "{d:0>4}", .{i}) catch unreachable;
+        try txn.put(&long_key, "x");
+    }
+    try txn.commit();
+
+    var rtxn = try store.begin(.read);
+    defer rtxn.abort();
+    for (0..60) |i| {
+        _ = std.fmt.bufPrint(&short_key, "z{d:0>3}", .{i}) catch unreachable;
+        try std.testing.expectEqualSlices(u8, &short_val, (try rtxn.get(&short_key)).?);
+    }
+    for (0..25) |i| {
+        _ = std.fmt.bufPrint(long_key[1..5], "{d:0>4}", .{i}) catch unreachable;
+        try std.testing.expectEqualStrings("x", (try rtxn.get(&long_key)).?);
+    }
+}
+
+test "multi-level split succeeds with minimum page cache capacity" {
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try Store.open(.{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .path = db.dbPath(),
+        .engine = .zid,
+        .durability = .off,
+        .page_size = format.min_page_size,
+        .cache_pages = 8,
+        .mmap_reads = false,
+    });
+    defer store.close();
+
+    var txn = try store.begin(.write);
+    // 120-byte keys fit at most 3 per 512-byte branch, so reverse inserts quickly reach
+    // height >= 5 and cascade a split across 4+ levels (>8 pages if kept pinned).
+    var key: [120]u8 = @splat('k');
+    var val: [20]u8 = @splat('v');
+    for (0..600) |i| {
+        const rev = 599 - i;
+        _ = std.fmt.bufPrint(key[0..6], "{d:0>6}", .{rev}) catch unreachable;
+        try txn.put(&key, &val);
+    }
+    try std.testing.expect(txn.height >= 5);
+    try txn.commit();
+}
+
+test "reopen refuses a meta page with an out-of-range root page" {
+    var db = TestDb.init();
+    defer db.deinit();
+    {
+        const store = try db.open();
+        defer store.close();
+        var meta = try store.pager.get(meta_page);
+        wr32(meta.payload(), meta_root_offset, 999);
+        meta.markDirty();
+        meta.release();
+        try store.pager.commit();
+    }
+    try std.testing.expectError(error.Corrupt, db.open());
+}
+
+test "cursor remains safe after a leaf read error" {
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try Store.open(.{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .path = db.dbPath(),
+        .engine = .zid,
+        .durability = .off,
+        .page_size = format.min_page_size,
+        .cache_pages = 32,
+        .mmap_reads = false,
+    });
+    defer store.close();
+
+    {
+        var txn = try store.begin(.write);
+        var key: [16]u8 = undefined;
+        var val: [120]u8 = @splat('v');
+        for (0..10) |i| {
+            _ = std.fmt.bufPrint(&key, "key-{d:0>12}", .{i}) catch unreachable;
+            try txn.put(&key, &val);
+        }
+        try txn.commit();
+    }
+    try std.testing.expect(store.height >= 2);
+    const second_leaf = blk: {
+        var root = try store.pager.get(store.root);
+        defer root.release();
+        break :blk branchChild(root.payload(), 1);
+    };
+    {
+        var leaf = try store.pager.get(second_leaf);
+        leaf.bytes()[4] = @backingInt(branch_page_type);
+        leaf.markDirty();
+        leaf.release();
+        try store.pager.commit();
+    }
+
+    var txn = try store.begin(.read);
+    defer txn.abort();
+    const cur = try txn.cursor();
+    defer cur.close();
+    _ = (try cur.first()).?;
+    var saw_corrupt = false;
+    while (true) {
+        const res = cur.next() catch |err| {
+            try std.testing.expectEqual(error.Corrupt, err);
+            saw_corrupt = true;
+            break;
+        };
+        if (res == null) break;
+    }
+    try std.testing.expect(saw_corrupt);
+    try std.testing.expectEqual(null, try cur.next());
 }

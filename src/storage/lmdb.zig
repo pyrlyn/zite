@@ -116,8 +116,10 @@ pub const Store = struct {
         if (self.active) return error.TransactionActive;
         var txn_opt: ?*MdbTxn = null;
         try check(mdb_txn_begin(self.env, null, if (mode == .read) mdb_rdonly else 0, &txn_opt));
+        const raw = txn_opt orelse return error.StorageFailure;
+        errdefer mdb_txn_abort(raw);
         const txn = try self.allocator.create(Txn);
-        txn.* = .{ .store = self, .txn = txn_opt.?, .write = mode == .write };
+        txn.* = .{ .store = self, .txn = raw, .write = mode == .write };
         self.active = true;
         return txn;
     }
@@ -221,3 +223,29 @@ pub const Cursor = struct {
         self.txn.store.allocator.destroy(self);
     }
 };
+
+test "Store.begin aborts the LMDB transaction if Txn allocation fails" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const written = std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/db\x00", .{&tmp.sub_path}) catch unreachable;
+    const path: [:0]const u8 = path_buf[0 .. written.len - 1 :0];
+
+    const store = try Store.open(.{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .path = path,
+        .engine = .lmdb,
+        .durability = .off,
+    });
+    defer store.close();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    store.allocator = failing.allocator();
+    for (0..140) |_| {
+        try std.testing.expectError(error.OutOfMemory, store.begin(.read));
+    }
+    store.allocator = std.testing.allocator;
+    const txn = try store.begin(.read);
+    txn.abort();
+}
