@@ -36,6 +36,7 @@ is on your `PATH`.
 
 | Document | Contents |
 | --- | --- |
+| [docs/Home.md](docs/Home.md) | Map of the documentation (an Obsidian vault rooted at the repository) |
 | [docs/architecture.md](docs/architecture.md) | Components, layering and key design choices |
 | [docs/plan.md](docs/plan.md) | Milestones, open design questions, risks |
 | [docs/storage-format.md](docs/storage-format.md) | File layer, page format, page cache, pager and WAL |

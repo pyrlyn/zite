@@ -1,3 +1,10 @@
+---
+title: Continuous integration
+tags:
+  - zite
+  - guide
+---
+
 # Continuous integration
 
 ## How it works
@@ -22,7 +29,7 @@ Runs on every pull request and on pushes to `main`.
 | Job | Runner | Steps |
 | --- | --- | --- |
 | Lint | Ubuntu 24.04 | `mise run fmt:check` (Zig and CUE formatting), `mise run ci:check` (workflow drift) |
-| Build and test | Ubuntu 24.04, macOS 15 | `mise run build`, `mise run test`; on Linux also `mise run fuzz` (bounded fuzzing) |
+| Build and test | Ubuntu 24.04, macOS 15 | `mise run build`, `mise run test`, `mise run test:zid` (ZID Engine only), `mise run bench:build`; on Linux also `mise run fuzz` (bounded fuzzing) |
 
 Every job installs the toolchain through `jdx/mise-action`, so CI uses exactly
 the versions pinned in `mise.toml`.
@@ -41,7 +48,9 @@ deleted.
 
 ## How to test it
 
-- `mise run ci` runs the same checks as CI, locally.
+- `mise run ci` runs the lint checks and the unit tests locally (`fmt:check`,
+  `ci:check`, `test`). CI also runs `test:zid`, `bench:build` and, on Linux,
+  `fuzz`.
 - `mise run ci:check` exits with status 1 if any generated file is stale or
   orphaned, and 2 if CUE is missing or fails to evaluate.
 

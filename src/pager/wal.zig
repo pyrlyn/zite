@@ -181,6 +181,9 @@ pub const Wal = struct {
     buffered_first: FrameNumber = 0,
     /// Frames in frame_buffer.
     buffered: u32 = 0,
+    /// The header in the file may not be `header`: writing it failed
+    /// part-way. The next append writes it again before any frame.
+    header_stale: bool = false,
 
     /// Truncates `file` and starts an empty log with `salt`. Syncs unless
     /// `sync` is false.
@@ -294,6 +297,9 @@ pub const Wal = struct {
     pub fn append(self: *Wal, page_number: PageNumber, page: []const u8, commit_page_count: PageNumber) Error!void {
         std.debug.assert(page.len == self.header.page_size);
         if (self.frame_count == std.math.maxInt(FrameNumber)) return error.WalFull;
+        // Frames chained to a header that is not in the file would be
+        // dropped by recovery. Whoever syncs the frames syncs the header.
+        if (self.header_stale) try self.writeFreshHeader(false);
         const frame = self.frame_count;
         var header: FrameHeader = .{
             .page_number = page_number,
@@ -374,6 +380,7 @@ pub const Wal = struct {
     fn writeFreshHeader(self: *Wal, sync_file: bool) Error!void {
         // Truncate first: a crash before the new header lands leaves an
         // empty log, which recovery treats as "main file is authoritative".
+        self.header_stale = true;
         try self.file.setLength(0);
         var bytes: [WalHeader.size]u8 = undefined;
         self.header.encode(&bytes);
@@ -381,6 +388,7 @@ pub const Wal = struct {
         if (sync_file) try self.file.sync();
         self.chain = self.header.checksum;
         self.committed_chain = self.header.checksum;
+        self.header_stale = false;
     }
 
     fn commitPending(self: *Wal, page_count: PageNumber) Error!void {
@@ -601,6 +609,33 @@ test "reset rejects frames left over from before it" {
     var wal = try Wal.open(testing.allocator, mem.file(), test_page_size, true);
     defer wal.deinit();
     try testing.expectEqual(@as(FrameNumber, 0), wal.committed_frames);
+}
+
+test "a reset that fails part-way leaves a log that keeps later commits" {
+    var mem = MemFile.init(testing.allocator);
+    defer mem.deinit();
+    var page: [test_page_size]u8 = undefined;
+    const page_count = 2;
+    // The fresh header is written but its sync fails; then its write fails.
+    for ([_]MemFile.Faults{ .{ .fail_syncs_after = 0 }, .{ .fail_writes_after = 0 } }) |faults| {
+        {
+            var wal = try Wal.create(testing.allocator, mem.file(), test_page_size, 0, true);
+            defer wal.deinit();
+            testPage(&page, 1, 'a');
+            try wal.append(1, &page, page_count);
+            mem.stats = .{};
+            mem.faults = faults;
+            try testing.expectError(error.InputOutput, wal.reset(true));
+            mem.faults = .{};
+            testPage(&page, 1, 'b');
+            try wal.append(1, &page, page_count);
+            try wal.sync();
+        }
+        var wal = try Wal.open(testing.allocator, mem.file(), test_page_size, true);
+        defer wal.deinit();
+        try testing.expectEqual(@as(FrameNumber, 1), wal.committed_frames);
+        try expectFrameValue(&wal, wal.findLatest(1).?, 'b');
+    }
 }
 
 test "a damaged or foreign header resets the log" {
