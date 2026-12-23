@@ -15,6 +15,20 @@ workflows: ci: #Workflow & {
 		"cancel-in-progress": true
 	}
 	jobs: {
+		sonar: {
+			name:              "SonarQube Cloud"
+			if:                "github.repository == 'pyrlyn/zite' && github.actor != 'dependabot[bot]' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'))"
+			"runs-on":         "ubuntu-24.04"
+			"timeout-minutes": 15
+			steps: [
+				{name: "Check out", uses: _actions.checkout, with: {"fetch-depth": 0, "persist-credentials": false}},
+				{
+					name: "SonarQube Cloud analysis"
+					uses: _actions.sonar
+					env: SONAR_TOKEN: "${{ secrets.SONAR_TOKEN }}"
+				},
+			]
+		}
 		lint: {
 			name:              "Lint (format and generated CI)"
 			"runs-on":         _runners.linux

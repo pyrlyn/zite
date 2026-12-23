@@ -56,6 +56,7 @@ Pinned to full commit SHAs in [`ci/cue/actions.cue`](../ci/cue/actions.cue).
 | --- | --- | --- | --- |
 | `actions/checkout` | v7.0.1 | `3d3c42e5aac5ba805825da76410c181273ba90b1` | Check out the repository |
 | `jdx/mise-action` | v5.6.0 | `138657d3802327733c2c415677eb495ff96a46ca` | Install the tools pinned in `mise.toml`, with caching |
+| `SonarSource/sonarqube-scan-action` | v9.0.0 | `df8fcbf68e4d0aa897a60b23717c13dec6bfe079` | Static analysis of Python tooling only |
 
 ## Updating a pin
 
