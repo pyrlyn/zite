@@ -29,6 +29,8 @@ package ci
 }
 
 _actions: {
+	// SonarSource/sonarqube-scan-action v9.0.0
+	sonar: "SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079"
 	// actions/checkout v7.0.1
 	checkout: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 	// jdx/mise-action v5.6.0
