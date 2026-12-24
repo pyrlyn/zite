@@ -56,6 +56,7 @@ Pinned to full commit SHAs in [`ci/cue/actions.cue`](../ci/cue/actions.cue).
 | --- | --- | --- | --- |
 | `actions/checkout` | v7.0.1 | `3d3c42e5aac5ba805825da76410c181273ba90b1` | Check out the repository |
 | `jdx/mise-action` | v5.6.0 | `138657d3802327733c2c415677eb495ff96a46ca` | Install the tools pinned in `mise.toml`, with caching |
+| `pyrlyn/ci` workflows `ci-command.yml` and `ci-report.yml` | none (pyrlyn/ci#9) | `6ef9d2e4bb1b1e1bcd3b33fad962d0de7e29d106` | Start CI from a comment and report its result |
 
 ## Updating a pin
 

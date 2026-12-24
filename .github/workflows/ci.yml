@@ -2,14 +2,19 @@
 # Edit the CUE sources in ci/cue and regenerate instead.
 name: CI
 "on":
-  pull_request: {}
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - ready_for_review
   push:
     branches:
       - main
+  workflow_dispatch: {}
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.head.label || format('{0}:{1}', github.repository_owner, github.ref_name) }}
   cancel-in-progress: true
 jobs:
   lint:
@@ -27,15 +32,10 @@ jobs:
         run: mise run fmt:check
       - name: Check workflows match ci/cue
         run: mise run ci:check
-  test:
-    name: Build and test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-24.04
-          - macos-15
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+  linux:
+    name: Build and test (ubuntu-24.04)
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Check out
@@ -54,4 +54,36 @@ jobs:
         run: mise run bench:build
       - name: Fuzz (bounded)
         run: mise run fuzz
-        if: runner.os == 'Linux'
+    needs: lint
+  macos:
+    name: Build and test (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install pinned toolchain
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+        with:
+          cache: true
+      - name: Build
+        run: mise run build
+      - name: Unit tests
+        run: mise run test
+      - name: Unit tests, ZID Engine only (-Dlmdb=false)
+        run: mise run test:zid
+      - name: Build the storage benchmark
+        run: mise run bench:build
+    needs: linux
+  manual-result:
+    name: manual result
+    uses: pyrlyn/ci/.github/workflows/ci-report.yml@6ef9d2e4bb1b1e1bcd3b33fad962d0de7e29d106
+    with:
+      needs: ${{ toJSON(needs) }}
+    needs:
+      - lint
+      - linux
+      - macos
+    if: always() && github.event_name == 'workflow_dispatch'
+    permissions:
+      statuses: write
