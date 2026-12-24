@@ -393,7 +393,19 @@ pub const Wal = struct {
 
     fn commitPending(self: *Wal, page_count: PageNumber) Error!void {
         // Reserve all index growth first so the merge below cannot fail
-        // halfway.
+        // halfway. Clean up any empty slots added before an OOM so
+        // LatestIterator never sees an empty frame list.
+        errdefer {
+            var cleanup = self.pending.iterator();
+            while (cleanup.next()) |entry| {
+                if (self.index.getPtr(entry.key_ptr.*)) |frames| {
+                    if (frames.items.len == 0) {
+                        frames.deinit(self.allocator);
+                        _ = self.index.remove(entry.key_ptr.*);
+                    }
+                }
+            }
+        }
         var it = self.pending.iterator();
         while (it.next()) |entry| {
             const slot = try self.index.getOrPut(self.allocator, entry.key_ptr.*);
@@ -722,4 +734,25 @@ test "frames beyond the write buffer read back before and after a flush" {
     defer reopened.deinit();
     try testing.expectEqual(@as(FrameNumber, 1), reopened.committed_frames);
     try expectFrameValue(&reopened, 0, committed_value);
+}
+
+test "commitPending OOM does not leave empty frame lists in the index" {
+    var mem = MemFile.init(testing.allocator);
+    defer mem.deinit();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var wal = try Wal.create(failing.allocator(), mem.file(), test_page_size, 0, false);
+    defer wal.deinit();
+
+    var page: [test_page_size]u8 = undefined;
+    testPage(&page, 1, 'a');
+    try wal.append(1, &page, 0);
+    testPage(&page, 2, 'b');
+    try wal.append(2, &page, 0);
+
+    failing.fail_index = failing.alloc_index + 2;
+    testPage(&page, 0, 'h');
+    try testing.expectError(error.OutOfMemory, wal.append(0, &page, 3));
+
+    var it = wal.latestCommitted();
+    while (it.next()) |_| {}
 }
