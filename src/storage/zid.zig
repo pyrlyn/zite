@@ -278,9 +278,13 @@ pub const Store = struct {
             .count = 0,
             .max_entry = 0,
         };
+        // `page_size` only matters for a new database (Pager.create checks
+        // it); an existing one keeps its own, so an invalid value here must
+        // not stop a reopen.
+        const cache_page_size = if (format.isValidPageSize(config.page_size)) config.page_size else api.default_page_size;
         const options: pager_mod.Options = .{
             .page_size = config.page_size,
-            .cache_pages = if (config.cache_pages != 0) config.cache_pages else if (format.isValidPageSize(config.page_size)) @intCast(api.default_cache_bytes / config.page_size) else 0,
+            .cache_pages = if (config.cache_pages != 0) config.cache_pages else @intCast(api.default_cache_bytes / cache_page_size),
             .synchronous = switch (config.durability) {
                 .off => .off,
                 .normal => .normal,
@@ -1203,6 +1207,25 @@ test "reopen refuses a meta page with an out-of-range root page" {
         try store.pager.commit();
     }
     try std.testing.expectError(error.Corrupt, db.open());
+}
+
+test "reopen ignores an invalid page size meant for a new database" {
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try db.open();
+    store.close();
+
+    const invalid_page_size = format.min_page_size + 1;
+    const reopened = try Store.open(.{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .path = db.dbPath(),
+        .engine = .zid,
+        .durability = .off,
+        .mmap_reads = false,
+        .page_size = invalid_page_size,
+    });
+    reopened.close();
 }
 
 test "cursor remains safe after a leaf read error" {
