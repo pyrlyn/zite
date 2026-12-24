@@ -165,7 +165,9 @@ truncation.
 - `commit()` appends every remaining dirty page, then the header page as the
   commit frame, then syncs the log if `synchronous` is `full`. If an error
   happens before the commit frame is written, the transaction is rolled
-  back. If only the final sync fails, the transaction is committed in memory
+  back. The log makes room in its in-memory index before it writes the
+  commit frame, so running out of memory never fails a commit whose frame
+  is already in the file. If only the final sync fails, the transaction is committed in memory
   but its durability is unknown; reopen to learn what survived.
 - `rollback()` drops the open transaction: uncommitted frames are forgotten
   (the next frame overwrites them) and the whole cache is cleared, because a
