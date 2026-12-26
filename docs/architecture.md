@@ -1,3 +1,10 @@
+---
+title: Zite architecture
+tags:
+  - zite
+  - architecture
+---
+
 # Zite architecture
 
 This document describes how Zite is put together. It is the target design;
@@ -81,7 +88,7 @@ Non-goals (for v0.x):
 
 - Fixed-size pages; the page size is chosen at database creation and stored
   in the file header (default 4 KiB, power of two from 512 B to 64 KiB).
-  The exact layout is in [storage-format.md](storage-format.md).
+  The exact layout is in [[storage-format|storage-format.md]].
 - Every page carries a header with its type, a checksum and the LSN of the
   last change, so torn pages are detected on read.
 - Writes go to an append-only WAL file next to the database. A commit is a
@@ -167,7 +174,7 @@ behind it, picked at open time with `Config.engine`:
 
 Code above the storage layer never names an engine, so switching engines
 changes no other code. The contract, configuration and benchmarks are in
-[storage.md](storage.md).
+[[docs/storage|storage.md]].
 
 The table engines below (M2–M3) are built on this layer: they map tables,
 indexes and engine-specific structures onto keys in the same store, so one
@@ -235,7 +242,7 @@ scans, hot copy). The faster option with the lower resource use wins, on
 benchmarks of at least 2 GB and 10 M to 50 M keys. Decided 2026-12-12 (see
 the plan's *Decisions*): the LMDB Engine is the primary engine and the ZID
 Engine, built on the pager + WAL described in this document, is the
-fallback, behind one interface ([storage.md](storage.md)).
+fallback, behind one interface ([[docs/storage|storage.md]]).
 
 ## SQLite compatibility
 

@@ -194,7 +194,9 @@ pub const Txn = union(EngineKind) {
 
     /// Ends the transaction, making a write transaction's changes visible
     /// and, with `Durability.full`, durable. On error the transaction is
-    /// ended and its changes are discarded.
+    /// ended and its changes are discarded, with one exception: if the ZID
+    /// Engine fails to sync a commit already written to its log, the changes
+    /// stay visible and whether they are durable is unknown until reopen.
     pub fn commit(self: Txn) Error!void {
         return switch (self) {
             .lmdb => |t| if (comptime lmdb_enabled) t.commit() else unreachable,

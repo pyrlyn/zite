@@ -1,3 +1,10 @@
+---
+title: Storage layer
+tags:
+  - zite
+  - reference
+---
+
 # Storage layer
 
 Zite stores ordered key-value data through one interface,

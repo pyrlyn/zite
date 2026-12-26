@@ -357,8 +357,11 @@ pub const MemFile = struct {
         self.stats.writes += 1;
         const copy = try self.allocator.dupe(u8, bytes);
         errdefer self.allocator.free(copy);
-        try self.unsynced.append(self.allocator, .{ .offset = offset, .bytes = copy });
+        // Record the write only once it is applied: a failed write must not
+        // leave its freed copy in the list.
+        try self.unsynced.ensureUnusedCapacity(self.allocator, 1);
         try self.applyWrite(bytes, offset);
+        self.unsynced.appendAssumeCapacity(.{ .offset = offset, .bytes = copy });
     }
 
     fn sync(ptr: *anyopaque) Error!void {
@@ -496,6 +499,22 @@ test "MemFile injects I/O faults" {
     mem.faults.fail_reads_after = 0;
     var buffer: [2]u8 = undefined;
     try testing.expectError(error.InputOutput, f.readAt(&buffer, 0));
+}
+
+test "MemFile write that runs out of memory keeps no freed bytes" {
+    const allocations_in_first_write = 3;
+    for (0..allocations_in_first_write + 1) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var mem = MemFile.init(failing.allocator());
+        defer mem.deinit();
+        const f = mem.file();
+        f.writeAt("abc", 0) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(usize, 0), mem.unsynced.items.len);
+            continue;
+        };
+        try testing.expectEqual(@as(usize, 1), mem.unsynced.items.len);
+    }
 }
 
 test "MemFile setLength truncates and zero-extends" {

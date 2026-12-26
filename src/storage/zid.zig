@@ -278,9 +278,13 @@ pub const Store = struct {
             .count = 0,
             .max_entry = 0,
         };
+        // `page_size` only matters for a new database (Pager.create checks
+        // it); an existing one keeps its own, so an invalid value here must
+        // not stop a reopen.
+        const cache_page_size = if (format.isValidPageSize(config.page_size)) config.page_size else api.default_page_size;
         const options: pager_mod.Options = .{
             .page_size = config.page_size,
-            .cache_pages = if (config.cache_pages != 0) config.cache_pages else if (format.isValidPageSize(config.page_size)) @intCast(api.default_cache_bytes / config.page_size) else 0,
+            .cache_pages = if (config.cache_pages != 0) config.cache_pages else @intCast(api.default_cache_bytes / cache_page_size),
             .synchronous = switch (config.durability) {
                 .off => .off,
                 .normal => .normal,
@@ -640,7 +644,16 @@ pub const Txn = struct {
             return;
         }
         const store = self.store;
+        const frames_before = store.pager.walFrames();
         self.commitInner() catch |err| {
+            // If the log sync failed, the commit frame is already in the log
+            // and the pager keeps the transaction (see Pager.commit): follow
+            // the new tree, or reads would start from a root that was split.
+            if (store.pager.walFrames() != frames_before) {
+                store.root = self.root;
+                store.height = self.height;
+                store.count = self.count;
+            }
             store.pager.rollback() catch {};
             self.finish();
             return mapError(err);
@@ -957,6 +970,70 @@ fn writeWholeFile(sub_path: []const u8, bytes: []const u8) !void {
     try file.file().writeAt(bytes, 0);
 }
 
+/// Forwards to another file; every sync fails while `fail_sync` is set.
+const FailingSyncFile = struct {
+    inner: vfs.File,
+    fail_sync: bool = false,
+
+    const vtable: vfs.File.VTable = .{ .readAt = readAt, .writeAt = writeAt, .sync = sync, .length = length, .setLength = setLength };
+
+    fn file(self: *FailingSyncFile) vfs.File {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+    fn from(ptr: *anyopaque) *FailingSyncFile {
+        return @ptrCast(@alignCast(ptr));
+    }
+    fn readAt(ptr: *anyopaque, buffer: []u8, offset: u64) vfs.Error!usize {
+        return from(ptr).inner.readAt(buffer, offset);
+    }
+    fn writeAt(ptr: *anyopaque, bytes: []const u8, offset: u64) vfs.Error!void {
+        return from(ptr).inner.writeAt(bytes, offset);
+    }
+    fn sync(ptr: *anyopaque) vfs.Error!void {
+        if (from(ptr).fail_sync) return error.InputOutput;
+        return from(ptr).inner.sync();
+    }
+    fn length(ptr: *anyopaque) vfs.Error!u64 {
+        return from(ptr).inner.length();
+    }
+    fn setLength(ptr: *anyopaque, new_length: u64) vfs.Error!void {
+        return from(ptr).inner.setLength(new_length);
+    }
+};
+
+test "a commit whose sync fails leaves earlier keys readable" {
+    const keys_per_txn = 30;
+    const value: [100]u8 = @splat('v');
+    const key_len = 3;
+    var key: [key_len]u8 = undefined;
+
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try db.open();
+    defer store.close();
+    var failing: FailingSyncFile = .{ .inner = store.pager.wal.file };
+    store.pager.wal.file = failing.file();
+
+    var txn = try store.begin(.write);
+    for (0..keys_per_txn) |i| try txn.put(try std.fmt.bufPrint(&key, "k{d:0>2}", .{i}), &value);
+    try txn.commit();
+
+    // Keys below the existing ones split the root leaf; the log sync fails
+    // after the commit frame is written, so the pager keeps the transaction.
+    txn = try store.begin(.write);
+    for (0..keys_per_txn) |i| try txn.put(try std.fmt.bufPrint(&key, "a{d:0>2}", .{i}), &value);
+    failing.fail_sync = true;
+    try std.testing.expectError(error.StorageFailure, txn.commit());
+    failing.fail_sync = false;
+
+    txn = try store.begin(.read);
+    defer txn.abort();
+    for (0..keys_per_txn) |i| {
+        try std.testing.expect(try txn.get(try std.fmt.bufPrint(&key, "k{d:0>2}", .{i})) != null);
+        try std.testing.expect(try txn.get(try std.fmt.bufPrint(&key, "a{d:0>2}", .{i})) != null);
+    }
+}
+
 test "reopen refuses a meta page with an unknown version" {
     var db = TestDb.init();
     defer db.deinit();
@@ -1130,6 +1207,25 @@ test "reopen refuses a meta page with an out-of-range root page" {
         try store.pager.commit();
     }
     try std.testing.expectError(error.Corrupt, db.open());
+}
+
+test "reopen ignores an invalid page size meant for a new database" {
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try db.open();
+    store.close();
+
+    const invalid_page_size = format.min_page_size + 1;
+    const reopened = try Store.open(.{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .path = db.dbPath(),
+        .engine = .zid,
+        .durability = .off,
+        .mmap_reads = false,
+        .page_size = invalid_page_size,
+    });
+    reopened.close();
 }
 
 test "cursor remains safe after a leaf read error" {

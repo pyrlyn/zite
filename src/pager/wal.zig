@@ -181,6 +181,9 @@ pub const Wal = struct {
     buffered_first: FrameNumber = 0,
     /// Frames in frame_buffer.
     buffered: u32 = 0,
+    /// The header in the file may not be `header`: writing it failed
+    /// part-way. The next append writes it again before any frame.
+    header_stale: bool = false,
 
     /// Truncates `file` and starts an empty log with `salt`. Syncs unless
     /// `sync` is false.
@@ -294,6 +297,9 @@ pub const Wal = struct {
     pub fn append(self: *Wal, page_number: PageNumber, page: []const u8, commit_page_count: PageNumber) Error!void {
         std.debug.assert(page.len == self.header.page_size);
         if (self.frame_count == std.math.maxInt(FrameNumber)) return error.WalFull;
+        // Frames chained to a header that is not in the file would be
+        // dropped by recovery. Whoever syncs the frames syncs the header.
+        if (self.header_stale) try self.writeFreshHeader(false);
         const frame = self.frame_count;
         var header: FrameHeader = .{
             .page_number = page_number,
@@ -307,6 +313,10 @@ pub const Wal = struct {
         try self.pending.ensureUnusedCapacity(self.allocator, 1);
         const buffer = try self.frameBuffer();
         if (self.buffered == write_buffer_frames) try self.flush();
+        // Recovery replays a commit frame once it is in the file, so make
+        // room in the index before writing it: the merge after the write
+        // must not fail and leave a commit on disk that memory dropped.
+        if (header.isCommit()) try self.reserveIndex(page_number);
         if (self.buffered == 0) self.buffered_first = frame;
         const frame_size: usize = @intCast(self.frameSize());
         const slot = buffer[@as(usize, self.buffered) * frame_size ..][0..frame_size];
@@ -316,6 +326,7 @@ pub const Wal = struct {
         if (header.isCommit()) {
             self.flush() catch |err| {
                 self.buffered -= 1;
+                self.dropEmptySlots(page_number);
                 return err;
             };
         }
@@ -323,7 +334,7 @@ pub const Wal = struct {
         self.pending.putAssumeCapacity(page_number, frame);
         self.frame_count = frame + 1;
         self.chain = header.checksum;
-        if (header.isCommit()) try self.commitPending(commit_page_count);
+        if (header.isCommit()) self.mergePending(commit_page_count);
     }
 
     /// Forgets every frame of the open transaction. The next frame
@@ -374,6 +385,7 @@ pub const Wal = struct {
     fn writeFreshHeader(self: *Wal, sync_file: bool) Error!void {
         // Truncate first: a crash before the new header lands leaves an
         // empty log, which recovery treats as "main file is authoritative".
+        self.header_stale = true;
         try self.file.setLength(0);
         var bytes: [WalHeader.size]u8 = undefined;
         self.header.encode(&bytes);
@@ -381,30 +393,49 @@ pub const Wal = struct {
         if (sync_file) try self.file.sync();
         self.chain = self.header.checksum;
         self.committed_chain = self.header.checksum;
+        self.header_stale = false;
     }
 
     fn commitPending(self: *Wal, page_count: PageNumber) Error!void {
-        // Reserve all index growth first so the merge below cannot fail
-        // halfway. Clean up any empty slots added before an OOM so
-        // LatestIterator never sees an empty frame list.
-        errdefer {
-            var cleanup = self.pending.iterator();
-            while (cleanup.next()) |entry| {
-                if (self.index.getPtr(entry.key_ptr.*)) |frames| {
-                    if (frames.items.len == 0) {
-                        frames.deinit(self.allocator);
-                        _ = self.index.remove(entry.key_ptr.*);
-                    }
-                }
-            }
-        }
+        try self.reserveIndex(null);
+        self.mergePending(page_count);
+    }
+
+    /// Makes room in the index for one more frame of every page in the open
+    /// transaction, and of `extra` if given, so `mergePending` cannot fail.
+    /// On error, removes the entries it added.
+    fn reserveIndex(self: *Wal, extra: ?PageNumber) Error!void {
+        errdefer self.dropEmptySlots(extra);
         var it = self.pending.iterator();
-        while (it.next()) |entry| {
-            const slot = try self.index.getOrPut(self.allocator, entry.key_ptr.*);
-            if (!slot.found_existing) slot.value_ptr.* = .empty;
-            try slot.value_ptr.ensureUnusedCapacity(self.allocator, 1);
-        }
-        it = self.pending.iterator();
+        while (it.next()) |entry| try self.reserveSlot(entry.key_ptr.*);
+        if (extra) |page| try self.reserveSlot(page);
+    }
+
+    fn reserveSlot(self: *Wal, page: PageNumber) Error!void {
+        const slot = try self.index.getOrPut(self.allocator, page);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.ensureUnusedCapacity(self.allocator, 1);
+    }
+
+    /// Removes the index entries that `reserveIndex` added and no commit
+    /// filled: LatestIterator must never see an empty frame list.
+    fn dropEmptySlots(self: *Wal, extra: ?PageNumber) void {
+        var it = self.pending.iterator();
+        while (it.next()) |entry| self.dropEmptySlot(entry.key_ptr.*);
+        if (extra) |page| self.dropEmptySlot(page);
+    }
+
+    fn dropEmptySlot(self: *Wal, page: PageNumber) void {
+        const frames = self.index.getPtr(page) orelse return;
+        if (frames.items.len != 0) return;
+        frames.deinit(self.allocator);
+        _ = self.index.remove(page);
+    }
+
+    /// Moves the open transaction's frames into the index and makes them
+    /// committed. `reserveIndex` must have made room for every one.
+    fn mergePending(self: *Wal, page_count: PageNumber) void {
+        var it = self.pending.iterator();
         while (it.next()) |entry| {
             self.index.getPtr(entry.key_ptr.*).?.appendAssumeCapacity(entry.value_ptr.*);
         }
@@ -615,6 +646,33 @@ test "reset rejects frames left over from before it" {
     try testing.expectEqual(@as(FrameNumber, 0), wal.committed_frames);
 }
 
+test "a reset that fails part-way leaves a log that keeps later commits" {
+    var mem = MemFile.init(testing.allocator);
+    defer mem.deinit();
+    var page: [test_page_size]u8 = undefined;
+    const page_count = 2;
+    // The fresh header is written but its sync fails; then its write fails.
+    for ([_]MemFile.Faults{ .{ .fail_syncs_after = 0 }, .{ .fail_writes_after = 0 } }) |faults| {
+        {
+            var wal = try Wal.create(testing.allocator, mem.file(), test_page_size, 0, true);
+            defer wal.deinit();
+            testPage(&page, 1, 'a');
+            try wal.append(1, &page, page_count);
+            mem.stats = .{};
+            mem.faults = faults;
+            try testing.expectError(error.InputOutput, wal.reset(true));
+            mem.faults = .{};
+            testPage(&page, 1, 'b');
+            try wal.append(1, &page, page_count);
+            try wal.sync();
+        }
+        var wal = try Wal.open(testing.allocator, mem.file(), test_page_size, true);
+        defer wal.deinit();
+        try testing.expectEqual(@as(FrameNumber, 1), wal.committed_frames);
+        try expectFrameValue(&wal, wal.findLatest(1).?, 'b');
+    }
+}
+
 test "a damaged or foreign header resets the log" {
     var mem = MemFile.init(testing.allocator);
     defer mem.deinit();
@@ -720,4 +778,32 @@ test "commitPending OOM does not leave empty frame lists in the index" {
 
     var it = wal.latestCommitted();
     while (it.next()) |_| {}
+}
+
+test "a commit that runs out of memory leaves no commit frame in the log" {
+    var mem = MemFile.init(testing.allocator);
+    defer mem.deinit();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    {
+        var wal = try Wal.create(failing.allocator(), mem.file(), test_page_size, 0, false);
+        defer wal.deinit();
+
+        var page: [test_page_size]u8 = undefined;
+        testPage(&page, 1, 'a');
+        try wal.append(1, &page, 0);
+        testPage(&page, 2, 'b');
+        try wal.append(2, &page, 0);
+
+        // The index runs out of memory while taking the commit: the caller
+        // rolls back, so the commit frame must not reach the file.
+        failing.fail_index = failing.alloc_index + 2;
+        testPage(&page, 0, 'h');
+        try testing.expectError(error.OutOfMemory, wal.append(0, &page, 3));
+        wal.rollback();
+        try testing.expectEqual(@as(FrameNumber, 0), wal.committed_frames);
+    }
+    var reopened = try Wal.open(testing.allocator, mem.file(), test_page_size, false);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(FrameNumber, 0), reopened.committed_frames);
+    try testing.expectEqual(null, reopened.findLatest(1));
 }
