@@ -16,7 +16,7 @@ CUE. Contribution rules are in `CONTRIBUTING.md`.
 | `src/pager/` | Page format, page cache, write-ahead log, pager |
 | `src/storage/` | Key-value storage interface, LMDB Engine, ZID Engine |
 | `bench/` | Storage benchmark and its results |
-| `ci/cue/`, `scripts/ci_gen.py` | Sources and generator of `.github/workflows/` |
+| `ci/cue/`, `ci/cue/gen.sh` | Sources and generator of `.github/workflows/` |
 | `docs/` | Documentation notes, `plan.md`, `toolchain.md` |
 
 ## Documentation

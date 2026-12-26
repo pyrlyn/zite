@@ -50,19 +50,20 @@ None. Scripts use the standard library only.
 
 ## GitHub Actions
 
-Pinned to full commit SHAs in [`ci/cue/actions.cue`](../ci/cue/actions.cue).
+Pinned to full commit SHAs in [pyrlyn/ci](https://github.com/pyrlyn/ci) (`steps`), at the commit
+in [`ci/cue/revision`](../ci/cue/revision).
 
 | Action | Tag | Commit | Used for |
 | --- | --- | --- | --- |
 | `actions/checkout` | v7.0.1 | `3d3c42e5aac5ba805825da76410c181273ba90b1` | Check out the repository |
-| `jdx/mise-action` | v5.6.0 | `138657d3802327733c2c415677eb495ff96a46ca` | Install the tools pinned in `mise.toml`, with caching |
+| `jdx/mise-action` | v5.6.2 | `409a78585f16b1cb5a75497118d8054c35839b01` | Install the tools pinned in `mise.toml`, with caching |
 | `pyrlyn/ci` workflows `ci-command.yml` and `ci-report.yml` | none (pyrlyn/ci#9) | `6ef9d2e4bb1b1e1bcd3b33fad962d0de7e29d106` | Start CI from a comment and report its result |
 
 ## Updating a pin
 
-1. Change the version in `mise.toml` (tools) or `ci/cue/actions.cue`
-   (actions; resolve the tag to a commit SHA with
-   `gh api repos/<owner>/<repo>/commits/<tag> --jq .sha`).
+1. Change the version in `mise.toml` (tools), or run
+   `bash ci/cue/gen.sh update` to take the pins of the newest pyrlyn/ci
+   (actions).
 2. Update the table in this file.
 3. Run `mise install`, `mise run ci:gen` and `mise run ci`.
 4. Open a PR that does only the update.
