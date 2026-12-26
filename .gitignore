@@ -11,3 +11,7 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+
+# Obsidian (the vault settings in .obsidian/app.json are tracked)
+.obsidian/workspace*.json
+.obsidian/cache

@@ -1,3 +1,10 @@
+---
+title: Continuous integration
+tags:
+  - zite
+  - guide
+---
+
 # Continuous integration
 
 ## How it works
@@ -48,7 +55,9 @@ deleted.
 
 ## How to test it
 
-- `mise run ci` runs the same checks as CI, locally.
+- `mise run ci` runs the lint checks and the unit tests locally (`fmt:check`,
+  `ci:check`, `test`). CI also runs `test:zid`, `bench:build` and, on Linux,
+  `fuzz`.
 - `mise run ci:check` exits with status 1 if any generated file is stale or
   orphaned, and 2 if CUE is missing or fails to evaluate.
 
