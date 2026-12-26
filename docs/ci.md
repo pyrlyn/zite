@@ -17,6 +17,7 @@ starts with a `DO NOT EDIT` header and CI fails if it drifts from the CUE.
 | --- | --- |
 | `ci/cue/actions.cue` | Shared definitions: workflow/job/step schemas, pinned actions, runner names, timeouts, the common setup steps |
 | `ci/cue/ci.cue` | The `CI` workflow |
+| `ci/cue/command.cue` | The `CI command` workflow, which starts `CI` from a comment |
 | `scripts/ci_gen.py` | Exports each entry of `workflows` with `cue export` and writes `.github/workflows/<name>.yml` |
 
 `scripts/ci_gen.py` also deletes generated workflow files whose CUE entry was
@@ -24,12 +25,18 @@ removed, but never touches a workflow file without the generated header.
 
 ### The CI workflow
 
-Runs on every pull request and on pushes to `main`.
+Runs on pushes to `main` and once per pull request, when it is opened,
+reopened or marked ready for review. Drafts and later pushes start nothing. To
+run it for the last commit, comment `/ci` or `run ci` on the pull request; the
+result appears there as the status `run ci / ci.yml`.
+
+The jobs run in this order, and a failed job stops the rest:
 
 | Job | Runner | Steps |
 | --- | --- | --- |
 | Lint | Ubuntu 24.04 | `mise run fmt:check` (Zig and CUE formatting), `mise run ci:check` (workflow drift) |
-| Build and test | Ubuntu 24.04, macOS 15 | `mise run build`, `mise run test`, `mise run test:zid` (ZID Engine only), `mise run bench:build`; on Linux also `mise run fuzz` (bounded fuzzing) |
+| Build and test | Ubuntu 24.04 | `mise run build`, `mise run test`, `mise run test:zid`, `mise run bench:build`, `mise run fuzz` (bounded fuzzing) |
+| Build and test | macOS 15 | The same without `mise run fuzz` |
 
 Every job installs the toolchain through `jdx/mise-action`, so CI uses exactly
 the versions pinned in `mise.toml`.
@@ -56,7 +63,7 @@ deleted.
 
 ## Limitations
 
-- Windows runners are not in the matrix yet (an open question in
+- There is no Windows job yet (an open question in
   [plan.md](plan.md)).
 - Coverage, sqllogictest, crash, binding and benchmark jobs arrive with the
   milestones that add them.

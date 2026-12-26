@@ -65,7 +65,8 @@ def render_workflows() -> dict[Path, str]:
     names = json.loads(cue_export(WORKFLOWS_FIELD, "json")).keys()
     rendered: dict[Path, str] = {}
     for name in sorted(names):
-        body = cue_export(f"{WORKFLOWS_FIELD}.{name}", "yaml")
+        # Index with a quoted name: `workflows.ci-command` would be a subtraction.
+        body = cue_export(f"{WORKFLOWS_FIELD}[{json.dumps(name)}]", "yaml")
         rendered[WORKFLOWS_DIR / f"{name}{WORKFLOW_SUFFIX}"] = HEADER + body
     return rendered
 
