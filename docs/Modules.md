@@ -22,7 +22,7 @@ flowchart TD
     api["src/storage/api.zig<br/>Store, Txn, Cursor, Range"]
     lmdb["src/storage/lmdb.zig<br/>LMDB Engine"]
     zid["src/storage/zid.zig<br/>ZID Engine (B+tree)"]
-    liblmdb["liblmdb 0.9.36 (C)"]
+    liblmdb["liblmdb (C)"]
     pager["src/pager/pager.zig<br/>Pager"]
     cache["src/pager/cache.zig<br/>page cache"]
     wal["src/pager/wal.zig<br/>write-ahead log"]

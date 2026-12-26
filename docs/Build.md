@@ -12,18 +12,18 @@ tags:
 Tools are pinned in [mise.toml](../mise.toml) and explained in
 [toolchain.md](toolchain.md).
 
-| Tool | Version | Used for |
-| --- | --- | --- |
-| Zig | 0.17.1 | Compiler, build system, unit tests, fuzzer, formatter |
-| Python | 3.14.11 | Helper scripts: CI generation, benchmark runner |
-| CUE | 0.18.0 | Source of the GitHub Actions workflows |
+| Tool | Used for |
+| --- | --- |
+| Zig | Compiler, build system, unit tests, fuzzer, formatter |
+| Python | Helper scripts: CI generation, benchmark runner |
+| CUE | Source of the GitHub Actions workflows |
 
 ```sh
 mise install
 ```
 
-[build.zig.zon](../build.zig.zon) sets `minimum_zig_version` to `0.17.1` and declares
-one dependency, LMDB 0.9.36, pinned by hash. It is fetched on first build into
+[build.zig.zon](../build.zig.zon) sets `minimum_zig_version` and declares one
+dependency, LMDB, pinned by hash. It is fetched on first build into
 `zig-pkg/`, which is git-ignored.
 
 ## Tasks
@@ -99,16 +99,20 @@ million 100-byte values and 2 million 1 KiB values). Results and their reading a
 
 ## What CI runs
 
-The `CI` workflow runs on every pull request and on pushes to `main`. It is generated
-from `ci/cue`; see [[ci]].
+The `CI` workflow runs on pushes to `main` and once per pull request, when it is opened,
+reopened or marked ready for review. Drafts and later pushes start nothing; comment `/ci`
+or `run ci` on the pull request to run it for the last commit. The jobs run in the order
+below, Linux before macOS, and a failed job stops the rest. The workflow is generated from
+`ci/cue`; see [[ci]].
 
 | Job | Runner | Steps |
 | --- | --- | --- |
 | Lint | `ubuntu-24.04` | `mise run fmt:check`, `mise run ci:check` |
-| Build and test | `ubuntu-24.04`, `macos-15` | `mise run build`, `mise run test`, `mise run test:zid`, `mise run bench:build`, and on Linux `mise run fuzz` |
+| Build and test | `ubuntu-24.04` | `mise run build`, `mise run test`, `mise run test:zid`, `mise run bench:build`, `mise run fuzz` |
+| Build and test | `macos-15` | The same without `mise run fuzz` |
 
-`mise run ci` covers the lint job and `mise run test`. Run `mise run test:zid` and
-`mise run fuzz` as well to match the rest of the workflow.
+`mise run ci` covers the lint job and `mise run test`. Run `mise run test:zid`,
+`mise run bench:build` and `mise run fuzz` as well to match the rest of the workflow.
 
 ## Contribution rules
 

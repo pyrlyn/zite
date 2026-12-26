@@ -61,8 +61,8 @@ What does not exist yet, and is planned in [plan.md](plan.md):
 
 ## Dependencies
 
-- Zig 0.17.1, Python 3.14.11 and CUE 0.18.0, pinned in [mise.toml](../mise.toml).
-- LMDB 0.9.36, fetched by the Zig package manager and compiled from C. It is optional:
+- Zig, Python and CUE, pinned in [mise.toml](../mise.toml).
+- LMDB, fetched by the Zig package manager and compiled from C. It is optional:
   `-Dlmdb=false` builds Zite without it. See [toolchain.md](toolchain.md).
 
 Zite does not depend on any other pyrlyn repository.
