@@ -40,8 +40,8 @@ Every task below is defined in [mise.toml](../mise.toml); run it with `mise run 
 | `bench:storage` | `python3 bench/run_storage_bench.py` (after `bench:build`) | Run the LMDB Engine against ZID Engine benchmark |
 | `fmt` | `zig fmt build.zig build.zig.zon src`, `cue fmt ./ci/cue` | Format Zig and CUE sources in place |
 | `fmt:check` | The same with `--check` | Fail if a source is not formatted |
-| `ci:gen` | `python3 scripts/ci_gen.py` | Regenerate `.github/workflows` from `ci/cue` |
-| `ci:check` | `python3 scripts/ci_gen.py --check` | Fail if the workflows are out of date |
+| `ci:gen` | `bash ci/cue/gen.sh` | Regenerate `.github/workflows` from `ci/cue` |
+| `ci:check` | `bash ci/cue/gen.sh check` | Fail if the workflows are out of date |
 | `ci` | `fmt:check`, `ci:check`, `test` | The local pre-PR check |
 
 Plain `zig build` and `zig build test` work when the pinned Zig is on `PATH`.

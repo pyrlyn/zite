@@ -10,18 +10,17 @@ tags:
 ## How it works
 
 The GitHub Actions workflows in `.github/workflows/` are **generated** from
-CUE sources in `ci/cue/`. Never edit the YAML by hand: every generated file
+CUE sources in `ci/cue/`. The rules that every pyrlyn repository shares (when
+CI starts, concurrency, the `/ci` command, action pins) come from
+[pyrlyn/ci](https://github.com/pyrlyn/ci). Never edit the YAML by hand: every generated file
 starts with a `DO NOT EDIT` header and CI fails if it drifts from the CUE.
 
 | File | Role |
 | --- | --- |
-| `ci/cue/actions.cue` | Shared definitions: workflow/job/step schemas, pinned actions, runner names, timeouts, the common setup steps |
-| `ci/cue/ci.cue` | The `CI` workflow |
-| `ci/cue/command.cue` | The `CI command` workflow, which starts `CI` from a comment |
-| `scripts/ci_gen.py` | Exports each entry of `workflows` with `cue export` and writes `.github/workflows/<name>.yml` |
-
-`scripts/ci_gen.py` also deletes generated workflow files whose CUE entry was
-removed, but never touches a workflow file without the generated header.
+| `ci/cue/ci.cue` | The `CI` workflow, runner names, timeouts and the common setup steps |
+| `ci/cue/ci-command.cue` | The `CI command` workflow, which starts `CI` from a comment |
+| `ci/cue/revision` | The commit of pyrlyn/ci in use |
+| `ci/cue/gen.sh` | Fetches pyrlyn/ci at that commit, exports each entry of `workflows` with `cue export` and writes `.github/workflows/<name>.yml` |
 
 ### The CI workflow
 
@@ -44,22 +43,23 @@ the versions pinned in `mise.toml`.
 ## How to change CI
 
 1. Edit or add CUE under `ci/cue/`. A new workflow is a new field
-   `workflows: <name>: #Workflow & {...}`.
+   `workflows: <name>: {...}`.
 2. Run `mise run ci:gen` to regenerate the YAML.
 3. Run `mise run ci:check` to confirm it is up to date.
 4. Commit both the CUE and the generated YAML.
 
+`bash ci/cue/gen.sh update` takes the newest pyrlyn/ci and regenerates the YAML.
+
 To disable a job, remove it from the CUE and regenerate. To disable a whole
-workflow, remove its `workflows` entry and regenerate; the YAML file is
-deleted.
+workflow, remove its `workflows` entry and its YAML file.
 
 ## How to test it
 
 - `mise run ci` runs the lint checks and the unit tests locally (`fmt:check`,
   `ci:check`, `test`). CI also runs `test:zid`, `bench:build` and, on Linux,
   `fuzz`.
-- `mise run ci:check` exits with status 1 if any generated file is stale or
-  orphaned, and 2 if CUE is missing or fails to evaluate.
+- `mise run ci:check` fails if the CUE does not evaluate or any generated file
+  is stale.
 
 ## Limitations
 

@@ -2,31 +2,31 @@
 //
 // Order: lint, then Linux, then macOS; a failed job stops the rest. A pull
 // request starts CI once, when it is opened or marked ready for review. After
-// that a `/ci` comment starts it (command.cue), and manual-result copies the
+// that a `/ci` comment starts it (ci-command.cue), and manual-result copies the
 // result to the commit, because GitHub does not show such a run on the pull
 // request.
 package ci
 
-import "list"
+import (
+	"list"
 
-workflows: ci: #Workflow & {
+	"github.com/pyrlyn/ci/pipeline"
+	shared "github.com/pyrlyn/ci/steps"
+)
+
+workflows: ci: {
 	name: "CI"
 	on: {
-		pull_request: types: ["opened", "reopened", "ready_for_review"]
+		pull_request: types: pipeline.#PullRequestTypes
 		push: branches:      ["main"]
 		workflow_dispatch: {}
 	}
 	permissions: contents: "read"
-	// A pull request and the manual runs on its branch share a group, so a new
-	// run replaces the old one.
-	concurrency: {
-		group:                "ci-${{ github.event.pull_request.head.label || format('{0}:{1}', github.repository_owner, github.ref_name) }}"
-		"cancel-in-progress": true
-	}
+	concurrency: pipeline.#Concurrency
 	jobs: {
 		lint: {
 			name:              "Lint (format and generated CI)"
-			if:                "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+			if:                pipeline.#NotDraft
 			"runs-on":         _runners.linux
 			"timeout-minutes": _jobTimeoutMinutes
 			steps: list.Concat([_setupSteps, [
@@ -50,21 +50,31 @@ workflows: ci: #Workflow & {
 			"timeout-minutes": _jobTimeoutMinutes
 			steps:             list.Concat([_setupSteps, _testSteps])
 		}
-		"manual-result": {
-			name:  "manual result"
-			needs: ["lint", "linux", "macos"]
-			if:    "always() && github.event_name == 'workflow_dispatch'"
-			permissions: statuses: "write"
-			uses: _reusable.report
-			with: needs: "${{ toJSON(needs) }}"
-		}
+		"manual-result": pipeline.#ManualResult & {needs: ["lint", "linux", "macos"]}
 	}
 }
 
 // The build and test steps shared by every operating system.
-_testSteps: [...#Step] & [
+_testSteps: [
 	{name: "Build", run: "mise run build"},
 	{name: "Unit tests", run: "mise run test"},
 	{name: "Unit tests, ZID Engine only (-Dlmdb=false)", run: "mise run test:zid"},
 	{name: "Build the storage benchmark", run: "mise run bench:build"},
+]
+
+// Runners used by CI. Linux and macOS are covered from M0; Windows is an
+// open question in docs/plan.md.
+_runners: {
+	linux: "ubuntu-24.04"
+	macos: "macos-15"
+}
+
+// Upper bound for any single job, so a hung test cannot burn runner time.
+_jobTimeoutMinutes: 20
+
+// Common prologue: check out the repo and install every tool pinned in
+// mise.toml (Zig, Python, CUE) with caching.
+_setupSteps: [
+	{name: "Check out", uses: shared.#Actions.checkout.ref},
+	{name: "Install pinned toolchain", uses: shared.#Actions.mise.ref, with: cache: true},
 ]

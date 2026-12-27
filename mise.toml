@@ -48,11 +48,11 @@ run = ["zig fmt --check build.zig build.zig.zon src", "cue fmt --check ./ci/cue"
 
 [tasks."ci:gen"]
 description = "Regenerate .github/workflows from the CUE sources in ci/cue"
-run = "python3 scripts/ci_gen.py"
+run = "bash ci/cue/gen.sh"
 
 [tasks."ci:check"]
 description = "Fail if .github/workflows is out of date with ci/cue"
-run = "python3 scripts/ci_gen.py --check"
+run = "bash ci/cue/gen.sh check"
 
 [tasks.ci]
 description = "Run every check CI runs, locally"
