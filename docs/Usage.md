@@ -94,7 +94,7 @@ Rules every engine follows (the full contract is in [[docs/storage#How it works]
 | `io` | required | `std.Io` instance |
 | `path` | required | Database file path, relative or absolute, zero-terminated |
 | `engine` | build-time default | `.lmdb` or `.zid` |
-| `create` | `true` | Create the database if the file does not exist |
+| `create` | `true` | Create the database if the file does not exist. ZID also finishes a creation that stopped before it committed (an empty file, or one with only its header page) |
 | `durability` | `.full` | `.full`, `.normal` or `.off`; see below |
 | `map_size` | 64 GiB | LMDB: maximum database size. ZID: address space reserved for memory-mapped reads |
 | `mmap_reads` | `true` | ZID only: read transactions read clean pages from a memory map of the main file |

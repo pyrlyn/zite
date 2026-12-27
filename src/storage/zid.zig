@@ -293,27 +293,28 @@ pub const Store = struct {
             .autocheckpoint_frames = config.autocheckpoint_frames,
             .mmap_size = if (config.mmap_reads) config.map_size else 0,
         };
-        if (created and try self.main.file().length() == 0) {
-            self.pager = try Pager.create(config.allocator, self.main.file(), self.wal.file(), options);
-            errdefer self.pager.deinit();
-            {
-                var meta = try self.pager.allocate(meta_page_type);
-                defer meta.release();
-                std.debug.assert(meta.number == meta_page);
-                var leaf = try self.pager.allocate(leaf_page_type);
-                defer leaf.release();
-                initNode(leaf.payload());
-                self.root = leaf.number;
-                self.height = 1;
-                const m = meta.payload();
-                wr32(m, meta_magic_offset, meta_magic);
-                wr32(m, meta_version_offset, meta_version);
+        // A main file without a header page, or with nothing but the header
+        // page, is a creation that did not finish: the process stopped (or
+        // the first open failed) between creating the file and committing
+        // the meta page. With `create`, finish it instead of refusing the
+        // file as corrupt forever.
+        const empty = try self.main.file().length() == 0;
+        self.pager = blk: {
+            if (created and empty) break :blk try Pager.create(config.allocator, self.main.file(), self.wal.file(), options);
+            if (config.create and empty) {
+                // The log may still hold a committed header page (with
+                // durability off the main file write can be lost): open first.
+                break :blk Pager.open(config.allocator, self.main.file(), self.wal.file(), options) catch |err| switch (err) {
+                    error.NotADatabase => try Pager.create(config.allocator, self.main.file(), self.wal.file(), options),
+                    else => return err,
+                };
             }
-            try self.writeMeta(self.root, self.height, 0);
-            try self.pager.commit();
+            break :blk try Pager.open(config.allocator, self.main.file(), self.wal.file(), options);
+        };
+        errdefer self.pager.deinit();
+        if (config.create and self.pager.pageCount() <= meta_page) {
+            try self.initNew();
         } else {
-            self.pager = try Pager.open(config.allocator, self.main.file(), self.wal.file(), options);
-            errdefer self.pager.deinit();
             var meta = try self.pager.get(meta_page);
             defer meta.release();
             if (meta.pageType() != meta_page_type) return error.Corrupt;
@@ -326,6 +327,29 @@ pub const Store = struct {
         }
         self.max_entry = maxEntrySize(self.pager.pageSize());
         return self;
+    }
+
+    /// Writes the meta page and an empty root leaf into a database that
+    /// holds only its header page, and commits them.
+    fn initNew(self: *Store) !void {
+        {
+            var meta = try self.pager.allocate(meta_page_type);
+            defer meta.release();
+            // Only the header page exists, so the freelist is empty and
+            // the first page allocated is the meta page.
+            if (meta.number != meta_page) return error.Corrupt;
+            var leaf = try self.pager.allocate(leaf_page_type);
+            defer leaf.release();
+            initNode(leaf.payload());
+            self.root = leaf.number;
+            self.height = 1;
+            self.count = 0;
+            const m = meta.payload();
+            wr32(m, meta_magic_offset, meta_magic);
+            wr32(m, meta_version_offset, meta_version);
+        }
+        try self.writeMeta(self.root, self.height, 0);
+        try self.pager.commit();
     }
 
     fn writeMeta(self: *Store, root: PageNumber, height: u32, count: u64) !void {
@@ -1283,4 +1307,70 @@ test "cursor remains safe after a leaf read error" {
     }
     try std.testing.expect(saw_corrupt);
     try std.testing.expectEqual(null, try cur.next());
+}
+
+/// Writes a key, then checks that the store reads it back.
+fn expectWritable(store: *Store) !void {
+    var txn = try store.begin(.write);
+    try txn.put("key", "value");
+    try txn.commit();
+    txn = try store.begin(.read);
+    defer txn.abort();
+    try std.testing.expectEqualStrings("value", (try txn.get("key")).?);
+}
+
+test "an open that failed after creating the file does not block the next one" {
+    var db = TestDb.init();
+    defer db.deinit();
+    // The first open creates the file, then refuses the page size.
+    try std.testing.expectError(error.StorageFailure, Store.open(.{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .path = db.dbPath(),
+        .engine = .zid,
+        .durability = .off,
+        .mmap_reads = false,
+        .page_size = format.min_page_size + 1,
+    }));
+    // The empty file it left behind is a database whose creation did not
+    // finish, not a corrupt one.
+    const store = try db.open();
+    defer store.close();
+    try expectWritable(store);
+}
+
+test "a database that stopped after its header page is finished by the next open" {
+    var db = TestDb.init();
+    defer db.deinit();
+    {
+        // What a process leaves when it stops between Pager.create and the
+        // commit of the meta page.
+        const cwd = std.Io.Dir.cwd();
+        var main = try vfs.OsFile.open(std.testing.io, cwd, db.dbPath(), .{ .mode = .create_new });
+        defer main.close();
+        var wal = try vfs.OsFile.open(std.testing.io, cwd, db.walPath(), .{ .mode = .open_or_create, .lock = false });
+        defer wal.close();
+        var pager = try Pager.create(std.testing.allocator, main.file(), wal.file(), .{});
+        pager.deinit();
+    }
+    // Without `create` the file is still refused.
+    try std.testing.expectError(error.Corrupt, Store.open(.{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .path = db.dbPath(),
+        .engine = .zid,
+        .create = false,
+        .mmap_reads = false,
+    }));
+    {
+        const store = try db.open();
+        defer store.close();
+        try expectWritable(store);
+    }
+    // The finished database reopens with its key.
+    const store = try db.open();
+    defer store.close();
+    var txn = try store.begin(.read);
+    defer txn.abort();
+    try std.testing.expectEqualStrings("value", (try txn.get("key")).?);
 }
