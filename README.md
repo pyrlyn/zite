@@ -1,3 +1,6 @@
+> [!WARNING]
+> **In development.** This project has no stable release yet.
+
 # Zite
 
 Zite is an embedded, single-file-friendly database engine written in Zig.
