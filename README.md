@@ -1,7 +1,7 @@
 > [!WARNING]
 > **In development.** This project has no stable release yet.
 
-# Zite
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg"><img src="assets/logo.svg" width="32" height="32" align="absmiddle" alt=""></picture> Zite</h1>
 
 Zite is an embedded, single-file-friendly database engine written in Zig.
 It aims to be an alternative to SQLite with:
