@@ -69,6 +69,13 @@ leaf starts a new page, so sequential loads produce full pages. Page 1
 holds the root, height and entry count. Files: path and path-wal; close
 checkpoints the log into the main file.
 
+A delete that leaves a page less than a quarter full merges it with a
+neighbour under the same parent if both fit on one page, and does the same
+for the branches above. A leaf that becomes empty is always freed. Of two
+merged pages the one nearer to the start of the file stays, and a checkpoint
+cuts the free pages at the end of the file off. This is always on and has no
+setting.
+
 Speed features (round 2):
 
 - Memory-mapped reads. Read transactions get clean pages straight from a
@@ -140,12 +147,23 @@ with every earlier commit, drops the torn transaction as a whole, accepts
 new writes and survives a second reopen. The pager-level power-loss
 scenarios with fault injection are in src/pager/recovery_test.zig.
 
+ZID space checks (in src/storage/zid.zig): random puts and deletes with keys
+of very different lengths, at the smallest cache and with open cursors, while
+a walk over the whole tree checks key order, separators, depth, the absence of
+empty leaves, and that every page is either in the tree or on the freelist;
+the file shrinks after deletes; an empty leaf that is an only child; and a
+neighbour page that cannot be read.
+
 ## Limitations
 
-- ZID: no page merge on delete (empty leaves stay until rewritten), no
-  overflow pages yet: key + value must fit a third of a page (about 1.3
-  KiB at 4 KiB pages, 2.7 KiB at 8 KiB; see zid.maxEntrySize). Use a larger
-  page size for bigger values.
+- ZID: no overflow pages yet: key + value must fit a third of a page (about
+  1.3 KiB at 4 KiB pages, 2.7 KiB at 8 KiB; see zid.maxEntrySize). Use a
+  larger page size for bigger values.
+- ZID gives space back only from the end of the file. A free page before the
+  last page in use stays in the file for later writes, and a delete moves no
+  entries unless a page is less than a quarter full and fits into a
+  neighbour. A full rebuild (VACUUM) is planned separately.
+- LMDB: the file never shrinks; freed pages are reused.
 - ZID with memory-mapped reads: pages a read transaction touches count as
   resident memory, as with LMDB, so a full scan's peak RSS approaches the
   file size (still about half of LMDB's, since the file is about half the

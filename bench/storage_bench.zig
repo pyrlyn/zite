@@ -8,6 +8,8 @@
 //!           overwrites, `mixed_batch` operations per commit
 //!   scan    full cursor scan
 //!   single  <param> commits of one new key each; reports p50/p99 latency
+//!   delete  delete nine of ten loaded keys in random order, <param> deletes
+//!           per commit; the driver reports the file size before and after
 //!
 //! Every commit uses Durability.full. Prints one JSON line. Driven by
 //! bench/run_storage_bench.py.
@@ -20,6 +22,8 @@ const storage = zite.storage;
 const key_len = 16;
 const word = 8;
 const mixed_batch = 1000;
+/// The delete phase keeps every tenth key.
+const delete_keep_one_in = 10;
 const ns_per_us = 1000.0;
 const ns_per_s = 1e9;
 const percent_p50 = 50;
@@ -73,7 +77,7 @@ pub fn main(init: std.process.Init) !void {
         argv[argc] = a;
     }
     if (argc != arg_count and argc != arg_count_with_page_size) {
-        std.debug.print("usage: zite-storage-bench <lmdb|zid> <path> <load|mixed|scan|single> <records> <value bytes> <param>\n", .{});
+        std.debug.print("usage: zite-storage-bench <lmdb|zid> <path> <load|mixed|scan|single|delete> <records> <value bytes> <param>\n", .{});
         return error.InvalidArguments;
     }
     const engine = std.meta.stringToEnum(storage.EngineKind, argv[1]) orelse return error.InvalidEngine;
@@ -153,6 +157,19 @@ pub fn main(init: std.process.Init) !void {
             latencies.appendAssumeCapacity(@intCast(now(io) - t0));
         }
         ops = param;
+    } else if (std.mem.eql(u8, phase, "delete")) {
+        var i: u64 = 0;
+        while (i < records) {
+            const txn = try store.begin(.write);
+            var batch: u64 = 0;
+            while (i < records and batch < param) : (i += 1) {
+                if (i % delete_keep_one_in == 0) continue;
+                if (!try txn.delete(makeKey(i, &key))) return error.MissingKey;
+                batch += 1;
+            }
+            try txn.commit();
+            ops += batch;
+        }
     } else return error.InvalidPhase;
     const elapsed: u64 = @intCast(now(io) - start);
     store.close();
