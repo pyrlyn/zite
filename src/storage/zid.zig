@@ -439,6 +439,9 @@ pub const Txn = struct {
     count: u64,
     version: u64 = 0,
     held: ?Page = null,
+    /// A put failed after it had begun to change the tree. The tree of this
+    /// transaction may miss entries, so it can only be thrown away.
+    broken: bool = false,
     cursors: u32 = 0,
     scratch: []u8,
 
@@ -475,6 +478,7 @@ pub const Txn = struct {
     /// Read access to a page: through the memory map in read transactions,
     /// through the cache (writable) in write transactions.
     fn fetch(self: *Txn, number: PageNumber) !Page {
+        if (self.broken) return error.BrokenTransaction;
         return if (self.write) self.pager().get(number) else self.pager().getReadOnly(number);
     }
 
@@ -521,6 +525,8 @@ pub const Txn = struct {
         const right_number: PageNumber = blk: {
             var leaf = try self.getLeaf(try self.descend(key, &path));
             defer leaf.release();
+            // From here on an error leaves a half-done change behind.
+            errdefer self.broken = true;
             const p = leaf.payload();
             const bound = leafLowerBound(p, key);
             if (bound.found) {
@@ -579,6 +585,7 @@ pub const Txn = struct {
             sep_len = first_key.len;
             break :blk right.number;
         };
+        errdefer self.broken = true;
         try self.insertParent(&path, @as(isize, @intCast(level)) - 1, sep_buf[0..sep_len], right_number);
     }
 
@@ -692,6 +699,7 @@ pub const Txn = struct {
     /// `checkStructure` with the errors of the storage interface. Returns
     /// the number of entries.
     pub fn checkIntegrity(self: *Txn, allocator: std.mem.Allocator) api.Error!u64 {
+        if (self.broken) return error.StorageFailure;
         const stats = self.checkStructure(allocator) catch |err| {
             return if (zid_check.isProblem(err)) error.Corrupt else mapError(err);
         };
@@ -714,6 +722,11 @@ pub const Txn = struct {
         }
         const store = self.store;
         const frames_before = store.pager.walFrames();
+        if (self.broken) {
+            store.pager.rollback() catch {};
+            self.finish();
+            return error.StorageFailure;
+        }
         self.commitInner() catch |err| {
             // If the log sync failed, the commit frame is already in the log
             // and the pager keeps the transaction (see Pager.commit): follow
@@ -1101,6 +1114,80 @@ test "a commit whose sync fails leaves earlier keys readable" {
         try std.testing.expect(try txn.get(try std.fmt.bufPrint(&key, "k{d:0>2}", .{i})) != null);
         try std.testing.expect(try txn.get(try std.fmt.bufPrint(&key, "a{d:0>2}", .{i})) != null);
     }
+}
+
+test "a put that fails half-way cannot be committed" {
+    // Large values: most splits are of leaves only.
+    try failedPutTest(8, 40);
+    // Long keys: few fit in a branch, so splits go on above the leaf.
+    try failedPutTest(100, 8);
+}
+
+/// Lets a log write fail in the middle of random puts, once per fault point,
+/// and checks that a put that had begun to change the tree spoils its
+/// transaction, and nothing else.
+fn failedPutTest(comptime key_len: usize, comptime value_len: usize) !void {
+    const committed_keys = 300;
+    const fault_points = 40;
+    const max_puts = 2000;
+    const value: [value_len]u8 = @splat('v');
+    const makeKey = struct {
+        /// Scattered keys, so puts land in full leaves all over the tree.
+        fn f(buffer: *[key_len]u8, i: usize) []const u8 {
+            buffer.* = @splat('k');
+            std.mem.writeInt(u64, buffer[0..@sizeOf(u64)], std.hash.int(@as(u64, i)), .big);
+            return buffer;
+        }
+    }.f;
+    var key: [key_len]u8 = undefined;
+    var refused: usize = 0;
+    for (0..fault_points) |fault_point| {
+        var main = vfs.MemFile.init(std.testing.allocator);
+        defer main.deinit();
+        var log = vfs.MemFile.init(std.testing.allocator);
+        defer log.deinit();
+        const store = try Store.openFiles(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+            .path = "",
+            .engine = .zid,
+            .page_size = format.min_page_size,
+            .cache_pages = 8,
+            .autocheckpoint_frames = 0,
+        }, main.file(), log.file());
+        defer store.close();
+        // A different number of keys moves the failing write to another step.
+        const before = committed_keys + fault_point;
+        var txn = try store.begin(.write);
+        for (0..before) |i| try txn.put(makeKey(&key, i), &value);
+        try txn.commit();
+
+        txn = try store.begin(.write);
+        log.faults.fail_writes_after = log.stats.writes;
+        const failed_at = for (before..before + max_puts) |i| {
+            txn.put(makeKey(&key, i), &value) catch break i;
+        } else return error.TestUnexpectedResult;
+        log.faults = .{};
+        const broken = txn.broken;
+        if (broken) {
+            refused += 1;
+            // Nothing of the half-changed tree can be read or kept.
+            try std.testing.expectError(error.StorageFailure, txn.get(makeKey(&key, 0)));
+            try std.testing.expectError(error.StorageFailure, txn.put(makeKey(&key, failed_at), &value));
+            try std.testing.expectError(error.StorageFailure, txn.delete(makeKey(&key, 0)));
+            try std.testing.expectError(error.StorageFailure, txn.checkIntegrity(std.testing.allocator));
+            try std.testing.expectError(error.StorageFailure, txn.commit());
+        } else {
+            // It failed before it changed anything: the rest is still good.
+            try txn.commit();
+        }
+        txn = try store.begin(.read);
+        defer txn.abort();
+        const kept = if (broken) before else failed_at;
+        try std.testing.expectEqual(@as(u64, kept), (try txn.checkStructure(std.testing.allocator)).entries);
+        for (0..kept) |i| try std.testing.expect(try txn.get(makeKey(&key, i)) != null);
+    }
+    try std.testing.expect(refused > 0);
 }
 
 test "reopen refuses a meta page with an unknown version" {
