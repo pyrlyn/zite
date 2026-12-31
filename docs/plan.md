@@ -7,6 +7,85 @@ milestone PR updates its own section (status, scope changes, what slipped).
 The architecture these milestones build is described in
 [architecture.md](architecture.md).
 
+## Remaining work (as of 2026-12-31)
+
+M0 is done and M1 is in progress: the pager, the WAL and the storage API
+with two engines are merged, and CI on `main` is green. SQL (M2) has not
+started and there is no release yet. This list groups the open work; the
+milestone sections below keep the detail. P1 is needed to finish M1, P2
+is planned scope, P3 comes later.
+
+### P1: to finish M1
+
+- [ ] **Build the storage-rel B+tree.** Give tables and indexes an
+  ordered store on top of the storage API, the last large part of M1.
+  Done when insert, delete, point seek and range scan work over both
+  storage engines; property tests check the tree invariants; crash tests
+  end with an integrity check of the tree; the storage docs describe the
+  layout and its limits. Source: M1 table, `m1/btree`.
+- [ ] **Store values larger than a page.** Rows with long text or
+  vectors can be stored on the ZID Engine. Done when open question 23
+  (overflow format and size limits) is decided; values above the
+  threshold use overflow pages, with checksums, and are freed with their
+  row; the largest key and value sizes are enforced with named errors
+  and tested at the boundary; `docs/limits.md` lists all limits. Depends
+  on: decision on open question 23. Source: *Large values and overflow
+  pages*, open question 23.
+
+### P2: planned
+
+- [ ] **Reclaim space in the ZID Engine.** Files shrink again after
+  deletes. Done when pages merge or are freed when a delete leaves them
+  empty or nearly empty; trailing free pages are cut off at a
+  checkpoint; the benchmark reports file size before and after a
+  delete-heavy workload. Source: *Vacuum and compaction*, open question
+  25.
+- [ ] **Let readers run while a writer is active.** The ZID Engine
+  offers snapshot readers next to its single writer. Done when several
+  read transactions can stay open during a write transaction and see a
+  stable snapshot; the pager enforces that a commit or checkpoint cannot
+  overwrite pages in use by a mapped read-only view; concurrency tests
+  cover readers during commits and checkpoints; open question 1 (access
+  from several processes) is decided and documented. Depends on:
+  decision on open question 1 for the part about several processes.
+  Source: [storage.md](storage.md),
+  [review notes](review/2026-12-27-review-notes.md), open question 1.
+- [ ] **Add coverage, a fuzz corpus and storage-level fault tests to
+  CI.** The v0.1 test goals can be measured. Done when a CI job reports
+  line coverage for the core; fuzz targets start from a committed corpus
+  that also runs as a regression test; random fault injection runs
+  against the ZID Engine, not only against the pager; an integrity check
+  in quick mode closes every crash test. Source: M1 table,
+  `m1/coverage`, and *Integrity check*.
+- [ ] **Fix the LMDB error mapping and the WAL salt after a reset.**
+  Error codes follow the running system, and a reset log always gets a
+  fresh salt. Done when lock errors use the platform's own constants,
+  and a deadlock is reported separately; a WAL that is reset after a
+  damaged header gets a random salt; both have regression tests. Source:
+  [review notes](review/2026-12-27-review-notes.md).
+- [ ] **Start M2: types, SQL, planner and executor.** The first
+  milestone that runs SQL. Done when the M2 section is split into pull
+  requests like M1; open questions 5, 6 and 25 are decided. Depends on:
+  M1. Source: section M2.
+
+### P3: later
+
+- [ ] **Close the ZID speed gap to LMDB.** Scans and random loads come
+  closer to the primary engine. Done when the storage benchmark shows
+  the gap before and after, and the plan records a target. Source: M1
+  table, `m1/storage-api`.
+- [ ] **Milestones M3 to M9.** Module system, driver and bindings,
+  benchmarks, vector and graph storage, SQLite compatibility, extended
+  types. Done when the *v0.1 exit criteria* hold. Depends on: M2.
+  Source: sections M3 to M9.
+
+### In progress
+
+- [#24](https://github.com/pyrlyn/zite/pull/24): site generator update,
+  waits for review.
+- [#14](https://github.com/pyrlyn/zite/pull/14): SonarCloud job, saved
+  as a backup branch; needs a decision.
+
 ## Ground rules for every milestone
 
 - One branch (`m<N>/<topic>`) and one PR per milestone. A milestone that
@@ -50,7 +129,7 @@ Split into PRs:
 | --- | --- | --- |
 | `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ☑ merged (#2) |
 | `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ☑ merged (#4) |
-| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints; round 3: interleaved CRC-32C, map-backed cache fills, quieter benchmark phases. Open: ZID scan and random-load gap to LMDB, overflow pages, page merge on delete | ☑ merged (#5); edge-case conformance tests ☑ merged (#6); ZID speed round 3 ◐ in review (#7) |
+| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints; round 3: interleaved CRC-32C, map-backed cache fills, quieter benchmark phases. Open: ZID scan and random-load gap to LMDB, overflow pages, page merge on delete | ☑ merged (#5); edge-case conformance tests ☑ merged (#6); ZID speed round 3 ☑ merged (#7) |
 | `m1/btree` | `storage-rel` B+tree: insert, delete, seek, range scan, property tests | ☐ |
 | `m1/coverage` | Coverage job in CI | ☐ |
 
