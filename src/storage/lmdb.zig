@@ -10,6 +10,15 @@ const MdbTxn = opaque {};
 const MdbCursor = opaque {};
 const Dbi = c_uint;
 const Val = extern struct { size: usize, data: ?[*]u8 };
+/// MDB_stat of lmdb.h.
+const Stat = extern struct {
+    page_size: c_uint = 0,
+    depth: c_uint = 0,
+    branch_pages: usize = 0,
+    leaf_pages: usize = 0,
+    overflow_pages: usize = 0,
+    entries: usize = 0,
+};
 
 extern "c" fn mdb_env_create(env: *?*Env) c_int;
 extern "c" fn mdb_env_set_mapsize(env: *Env, size: usize) c_int;
@@ -19,6 +28,7 @@ extern "c" fn mdb_txn_begin(env: *Env, parent: ?*MdbTxn, flags: c_uint, txn: *?*
 extern "c" fn mdb_txn_commit(txn: *MdbTxn) c_int;
 extern "c" fn mdb_txn_abort(txn: *MdbTxn) void;
 extern "c" fn mdb_dbi_open(txn: *MdbTxn, name: ?[*:0]const u8, flags: c_uint, dbi: *Dbi) c_int;
+extern "c" fn mdb_stat(txn: *MdbTxn, dbi: Dbi, stat: *Stat) c_int;
 extern "c" fn mdb_put(txn: *MdbTxn, dbi: Dbi, key: *Val, data: *Val, flags: c_uint) c_int;
 extern "c" fn mdb_get(txn: *MdbTxn, dbi: Dbi, key: *Val, data: *Val) c_int;
 extern "c" fn mdb_del(txn: *MdbTxn, dbi: Dbi, key: *Val, data: ?*Val) c_int;
@@ -154,6 +164,15 @@ pub const Txn = struct {
         if (rc == mdb_notfound) return false;
         try check(rc);
         return true;
+    }
+
+    /// LMDB has no public check of its tree, so this returns only the
+    /// number of entries it keeps; `api.Txn.checkIntegrity` compares it with
+    /// what cursors find.
+    pub fn checkIntegrity(self: *Txn, _: std.mem.Allocator) api.Error!u64 {
+        var stat: Stat = .{};
+        try check(mdb_stat(self.txn, self.store.dbi, &stat));
+        return stat.entries;
     }
 
     pub fn cursor(self: *Txn) api.Error!*Cursor {

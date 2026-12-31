@@ -192,6 +192,40 @@ pub const Txn = union(EngineKind) {
         };
     }
 
+    /// Checks the whole store as this transaction sees it and returns the
+    /// number of entries, or `error.Corrupt`. Both engines: a scan forward
+    /// and a scan backward find the same number of entries, strictly
+    /// ordered, as the engine counts. ZID Engine only: every page is
+    /// verified, reachable exactly once and a valid node of the tree or part
+    /// of the freelist (see `zid_check.zig`). Reads the whole file.
+    pub fn checkIntegrity(self: Txn, allocator: std.mem.Allocator) Error!u64 {
+        const entries = switch (self) {
+            .lmdb => |t| if (comptime lmdb_enabled) try t.checkIntegrity(allocator) else unreachable,
+            .zid => |t| try t.checkIntegrity(allocator),
+        };
+        const c = try self.cursor();
+        defer c.close();
+        if (try scan(c, .gt) != entries or try scan(c, .lt) != entries) return error.Corrupt;
+        return entries;
+    }
+
+    /// Entries from one end of the store to the other. Each key must compare
+    /// as `direction` with the one before it.
+    fn scan(c: Cursor, direction: std.math.Order) Error!u64 {
+        var previous: [max_key_len]u8 = undefined;
+        var previous_len: usize = 0;
+        var entries: u64 = 0;
+        var entry = if (direction == .gt) try c.first() else try c.last();
+        while (entry) |e| : (entry = if (direction == .gt) try c.next() else try c.prev()) {
+            if (e.key.len == 0 or e.key.len > max_key_len) return error.Corrupt;
+            if (entries != 0 and std.mem.order(u8, e.key, previous[0..previous_len]) != direction) return error.Corrupt;
+            @memcpy(previous[0..e.key.len], e.key);
+            previous_len = e.key.len;
+            entries += 1;
+        }
+        return entries;
+    }
+
     /// Ends the transaction, making a write transaction's changes visible
     /// and, with `Durability.full`, durable. On error the transaction is
     /// ended and its changes are discarded, with one exception: if the ZID
@@ -289,5 +323,6 @@ pub const Range = struct {
 test {
     if (lmdb_enabled) _ = lmdb;
     _ = zid;
+    _ = @import("zid_check.zig");
     _ = @import("conformance_test.zig");
 }
