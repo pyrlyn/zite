@@ -146,7 +146,7 @@ pub const Pager = struct {
         };
         // Reset the log before the main file gets a header: a log left over
         // from an older database must never be replayed onto this one.
-        var wal = try Wal.create(allocator, wal_file, options.page_size, 0, sync_files);
+        var wal = try Wal.create(allocator, wal_file, options.page_size, Wal.randomSalt(wal_file), sync_files);
         errdefer wal.deinit();
 
         var self = try init(allocator, file, wal, header, options);
@@ -686,6 +686,33 @@ test "create, write, commit, reopen" {
         try testing.expectEqual(test_page_type, page.pageType());
         try expectPattern(page.payload(), i);
     }
+}
+
+test "a new database rejects frames of the log it replaced" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    var old_log: std.ArrayList(u8) = .empty;
+    defer old_log.deinit(testing.allocator);
+    {
+        // The log of an older database, as `create` used to write it.
+        var old = try Wal.create(testing.allocator, files.wal.file(), small_page_size, 0, true);
+        defer old.deinit();
+        var page: [small_page_size]u8 = undefined;
+        format.initPage(&page, test_page_type, 1);
+        format.seal(&page);
+        try old.append(1, &page, 2);
+        try old_log.appendSlice(testing.allocator, files.wal.current.items);
+    }
+    {
+        var pager = try files.create(small_options);
+        pager.deinit();
+    }
+    // A file system that resurrects the old frames after the truncation.
+    try files.wal.file().writeAt(old_log.items[wal_mod.WalHeader.size..], wal_mod.WalHeader.size);
+    var pager = try files.open(small_options);
+    defer pager.deinit();
+    try testing.expectEqual(@as(PageNumber, 1), pager.pageCount());
+    try testing.expectEqual(@as(u32, 0), pager.walFrames());
 }
 
 test "commits live in the log until a checkpoint copies them" {

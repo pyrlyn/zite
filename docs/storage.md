@@ -42,6 +42,9 @@ Contract shared by both engines (enforced by src/storage/conformance_test.zig):
 - A cursor in a write transaction keeps its place across put and delete.
 - next/prev on a fresh cursor behave like first/last. After a move returns
   null, seek again before moving.
+- DatabaseLocked means that another opener holds the lock (EAGAIN on every
+  system). Deadlock is separate (EDEADLK, LMDB Engine only): waiting for the
+  lock would never end.
 - Durability.full: commit returns after the data is on stable storage.
   normal: atomic, recent commits may be lost on power loss. off: no syncs.
 

@@ -63,7 +63,7 @@ Depends on: every module below and the generated `build_options` module.
 ## File layer
 
 [src/os/vfs.zig](../src/os/vfs.zig). All I/O goes through `vfs.File`: `readAt`,
-`readExactAt`, `writeAt`, `sync`, `length`, `setLength` and `map` (a read-only memory
+`readExactAt`, `writeAt`, `sync`, `length`, `setLength`, `random` and `map` (a read-only memory
 map).
 
 - `OsFile` opens a real file, by default with an exclusive advisory lock; a second
