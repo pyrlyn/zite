@@ -51,7 +51,7 @@ Split into PRs:
 | `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ☑ merged (#2) |
 | `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ☑ merged (#4) |
 | `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints; round 3: interleaved CRC-32C, map-backed cache fills, quieter benchmark phases. Open: ZID scan and random-load gap to LMDB, overflow pages, page merge on delete | ☑ merged (#5); edge-case conformance tests ☑ merged (#6); ZID speed round 3 ◐ in review (#7) |
-| `m1/btree` | `storage-rel` B+tree: insert, delete, seek, range scan, property tests | ☐ |
+| `m1/btree` | `storage-rel` trees over the storage API (docs/storage-rel.md): insert, delete, seek, range scan, structural integrity check, property tests, crash tests with fault injection. Open: overflow pages (question 23), the tree key layout (question 29) | ◐ in review |
 | `m1/coverage` | Coverage job in CI | ☐ |
 
 Format decisions taken in `m1/pager` (open questions 3 and 4, revisable
@@ -575,7 +575,7 @@ integrity_check`, run on a read snapshot so it works on a live database.
   the freelist); B+tree invariants (key order, balanced depth, separator
   keys); index entries match table rows; catalog consistency.
 - Page-level checks in M1 (every crash test ends with one), structural
-  checks in `m1/btree`, index and catalog checks in M2, exposed through the
+  checks in `m1/btree` (`Txn.checkIntegrity`, full mode only; docs/storage.md), index and catalog checks in M2, exposed through the
   driver, the C ABI and SQL in M4.
 
 ### Benchmarks against LMDB and RocksDB in M5
@@ -688,6 +688,18 @@ Resolved questions move to *Decisions* below.
    headers rewrites the table, like `VACUUM`. The alternative is a header on
    every value of every table, which costs about 9 bytes per value even
    when compression is never used, but gives LMDB tables a value checksum.
+
+29. **Tree key layout in storage-rel** [M2, before the catalog]. Trees share
+   one store, each entry's key starting with its tree id. Provisional
+   choice in `m1/btree`: a fixed 4-byte big-endian id, id 0 reserved, and no
+   record of the trees in the file. It is simple and allows 2^32 - 1 trees,
+   and costs 4 bytes per key (keys up to 507 bytes instead of 511). Open:
+   (a) fixed width or an order-preserving variable-length id (1 byte for the
+   first trees); (b) what id 0 or a low range is for (the catalog, file-wide
+   records such as the required modules); (c) who hands out ids and whether
+   an id may be used again after `DROP TABLE`; (d) how the vector and graph
+   engines share the key space with storage-rel, by ids from the same
+   sequence or by an engine byte in front.
 
 ## Decisions
 

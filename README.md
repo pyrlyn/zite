@@ -18,8 +18,8 @@ It aims to be an alternative to SQLite with:
 
 > **Status: M1 in progress.** The file layer, page format, page cache,
 > pager, write-ahead log (atomic commits, rollback, checkpoints, crash
-> recovery) and the storage layer (LMDB Engine and ZID Engine behind one
-> key-value interface) exist. There is no SQL yet. See [docs/plan.md](docs/plan.md) for the milestones.
+> recovery), the storage layer (LMDB Engine and ZID Engine behind one
+> key-value interface) and the storage-rel trees for tables and indexes exist. There is no SQL yet. See [docs/plan.md](docs/plan.md) for the milestones.
 
 ## Quick start
 

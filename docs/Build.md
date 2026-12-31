@@ -79,10 +79,12 @@ Tests live next to the code and are all reached from `src/root.zig`:
 - power-loss scenarios with fault injection in `src/pager/recovery_test.zig`;
 - the storage conformance suite in `src/storage/conformance_test.zig`, run against
   every compiled-in engine;
-- ZID Engine reopen and torn-log tests in `src/storage/zid.zig`.
+- ZID Engine reopen and torn-log tests in `src/storage/zid.zig`, and tests of its
+  structure check in `src/storage/zid_check.zig`;
+- contract, property and crash tests of the storage-rel trees in `src/storage/rel/`.
 
-What each group covers is listed in [[storage-format#How to test it]] and
-[[docs/storage#How to test]].
+What each group covers is listed in [[storage-format#How to test it]],
+[[docs/storage#How to test]] and [[storage-rel#How to test]].
 
 ## Benchmark
 
