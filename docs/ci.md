@@ -29,13 +29,15 @@ reopened or marked ready for review. Drafts and later pushes start nothing. To
 run it for the last commit, comment `/ci` or `run ci` on the pull request; the
 result appears there as the status `run ci / ci.yml`.
 
-The jobs run in this order, and a failed job stops the rest:
+The jobs run in this order, the last two side by side. A failed job stops the jobs
+after it:
 
 | Job | Runner | Steps |
 | --- | --- | --- |
 | Lint | Ubuntu 24.04 | `mise run fmt:check` (Zig and CUE formatting), `mise run ci:check` (workflow drift) |
 | Build and test | Ubuntu 24.04 | `mise run build`, `mise run test`, `mise run test:zid`, `mise run bench:build`, `mise run fuzz` (bounded fuzzing) |
-| Build and test | macOS 15 | The same without `mise run fuzz` |
+| Line coverage | Ubuntu 24.04 | `mise run coverage` (fails below 85 %), then the summary goes to the page of the run |
+| Build and test | macOS 15 | The same as on Ubuntu without `mise run fuzz` |
 
 Every job installs the toolchain through `jdx/mise-action`, so CI uses exactly
 the versions pinned in `mise.toml`.
@@ -57,7 +59,7 @@ workflow, remove its `workflows` entry and its YAML file.
 
 - `mise run ci` runs the lint checks and the unit tests locally (`fmt:check`,
   `ci:check`, `test`). CI also runs `test:zid`, `bench:build` and, on Linux,
-  `fuzz`.
+  `fuzz` and `coverage`.
 - `mise run ci:check` fails if the CUE does not evaluate or any generated file
   is stale.
 
@@ -65,6 +67,6 @@ workflow, remove its `workflows` entry and its YAML file.
 
 - There is no Windows job yet (an open question in
   [plan.md](plan.md)).
-- Coverage, sqllogictest, crash, binding and benchmark jobs arrive with the
+- Sqllogictest, crash, binding and benchmark jobs arrive with the
   milestones that add them.
 - Security-scan workflows are deliberately not part of this repository.

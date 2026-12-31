@@ -225,8 +225,9 @@ What the tests cover:
 | Cache | empty frames first, pinned frames never evicted, `CacheFull`, clock second chance |
 | WAL | header round-trip and damage, pending vs committed visibility, snapshot lookups, rollback overwrite, recovery drops the uncommitted tail, stops at a torn frame, rejects frames from before a reset, resets on a damaged or foreign header |
 | Fuzz (WAL) | recovery never crashes on a log with arbitrary bytes written anywhere |
+| Fuzz corpus | every file in `src/pager/fuzz_corpus/` runs through its fuzz target in each test run and leads to the outcome in its name |
 | Pager | create/commit/reopen on `MemFile` and on a real file, commits stay in the log until checkpoint, uncommitted changes vanish on reopen, rollback (including evicted pages and pages re-read from uncommitted frames), pinned-page and open-transaction checks, automatic checkpoints, failed automatic checkpoint, failed commit rolls back, freelist reuse, double free, corrupt freelist, range checks, header damage, a torn main header replaced from the log, corrupted and misdirected pages, I/O errors leave the pager usable, model test with 8 seeds × 400 random operations including commit, rollback, checkpoint and reopen |
-| Crash (`recovery_test.zig`) | 150 scenarios each for `full` and `normal`: random transactions, a fault armed at a random point that fires during a commit, an eviction or a checkpoint, then a power loss that tears unsynced writes of both files at quarter-page granularity. Recovery must open, return exactly an allowed committed state (never a mix), and accept new transactions |
+| Crash (`recovery_test.zig`) | 150 scenarios each for `full` and `normal`: random transactions, a fault armed at a random point that fires during a commit, an eviction or a checkpoint, then a power loss that tears unsynced writes of both files at quarter-page granularity. Recovery must open, return exactly an allowed committed state (never a mix), and accept new transactions. After each reopen every page has a valid checksum and is live or on the freelist, never both |
 
 The crash suite was checked by planting bugs one at a time; each of these
 makes it fail: no log sync on a `full` commit, no log sync before the
@@ -250,8 +251,6 @@ re-read from uncommitted frames (caught by its regression test).
   log, so huge transactions grow the log until they commit.
 - One opener per file (exclusive lock); no shared or read-only opening yet.
 - The freelist uses one page per free page and never shrinks the file.
-- The fuzz targets have no committed corpus yet; the fuzzer starts from
-  empty input each run.
 - `mise run fuzz` builds in ReleaseSafe: on x86-64, Debug builds use Zig's
   self-hosted backend, which produces no coverage data for the fuzzer
   (CI failed with "pcs_len was zero" before this was fixed).

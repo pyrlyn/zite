@@ -697,6 +697,11 @@ test "a damaged or foreign header resets the log" {
 }
 
 fn fuzzRecovery(_: void, smith: *testing.Smith) anyerror!void {
+    _ = try recoverDamagedLog(smith);
+}
+
+/// Returns the number of frames that recovery kept.
+fn recoverDamagedLog(smith: *testing.Smith) !FrameNumber {
     var mem = MemFile.init(testing.allocator);
     defer mem.deinit();
     // A valid header followed by arbitrary bytes: recovery must not crash
@@ -715,6 +720,8 @@ fn fuzzRecovery(_: void, smith: *testing.Smith) anyerror!void {
             testPage(&page, page_number, smith.value(u8));
             try wal.append(page_number, &page, if (smith.value(bool)) commit_page_count else 0);
         }
+        // Appended frames wait in a buffer until the log is synced.
+        try wal.sync();
     }
     var noise: [FrameHeader.size + test_page_size]u8 = undefined;
     const noise_len = smith.slice(&noise);
@@ -725,10 +732,29 @@ fn fuzzRecovery(_: void, smith: *testing.Smith) anyerror!void {
     defer wal.deinit();
     try testing.expect(!wal.hasPending());
     try testing.expect(wal.committed_frames <= wal.frame_count);
+    return wal.committed_frames;
+}
+
+/// Logs with four frames: a commit of two, a commit of one, and one frame
+/// that was never committed. From scripts/make_fuzz_corpus.py.
+const recovery_corpus = [_][]const u8{
+    @embedFile("fuzz_corpus/wal-uncommitted-tail.bin"),
+    @embedFile("fuzz_corpus/wal-bytes-after-end.bin"),
+    @embedFile("fuzz_corpus/wal-torn-second-commit.bin"),
+    @embedFile("fuzz_corpus/wal-torn-first-frame.bin"),
+    @embedFile("fuzz_corpus/wal-damaged-header.bin"),
+};
+
+test "the fuzz corpus of the log stops recovery at each kind of damage" {
+    const kept = [recovery_corpus.len]FrameNumber{ 3, 3, 2, 0, 0 };
+    for (recovery_corpus, kept) |input, expected| {
+        var smith: testing.Smith = .{ .in = input };
+        try testing.expectEqual(expected, try recoverDamagedLog(&smith));
+    }
 }
 
 test "fuzz: WAL recovery never crashes on damaged logs" {
-    try testing.fuzz({}, fuzzRecovery, .{});
+    try testing.fuzz({}, fuzzRecovery, .{ .corpus = &recovery_corpus });
 }
 
 test "frames beyond the write buffer read back before and after a flush" {

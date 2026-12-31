@@ -80,7 +80,8 @@ Non-goals (for v0.x):
 | `src/storage/vector/` | `storage-vector` with HNSW | M6 |
 | `src/storage/graph/` | `storage-graph` | M7 |
 | `modules/sqlite-compat/` | Dialect, file import, `sqlite3_*` shim | M8 |
-| `tests/` | sqllogictest files, fuzz corpora, crash and concurrency tests | M1 onward |
+| `tools/coverage/` | Test runner that reports line coverage (done) | M1 |
+| `tests/` | sqllogictest files, crash and concurrency tests | M1 onward |
 
 ## Core components
 
