@@ -25,7 +25,7 @@
 //! Page 1 is the meta page: root page, tree height and entry count.
 //!
 //! Limitations: no page merge on delete (empty leaves stay in the tree),
-//! no overflow pages (see `maxEntrySize`), one transaction at a time.
+//! no overflow pages (see `maxEntrySize`), calls from one thread at a time.
 
 const std = @import("std");
 const api = @import("api.zig");
@@ -379,13 +379,14 @@ pub const Store = struct {
     }
 
     pub fn begin(self: *Store, mode: api.Mode) api.Error!*Txn {
-        if (self.writer or (mode == .write and self.readers != 0)) return error.TransactionActive;
+        if (mode == .write and self.writer) return error.TransactionActive;
         const txn = try self.allocator.create(Txn);
         errdefer self.allocator.destroy(txn);
         const scratch = try self.allocator.alloc(u8, self.pager.pageSize());
         txn.* = .{
             .store = self,
             .write = mode == .write,
+            .snapshot = if (mode == .write) null else self.pager.beginSnapshot(),
             .root = self.root,
             .height = self.height,
             .count = self.count,
@@ -406,6 +407,8 @@ const Path = struct {
 pub const Txn = struct {
     store: *Store,
     write: bool,
+    /// What a read transaction sees; null in a write transaction.
+    snapshot: ?pager_mod.Snapshot,
     root: PageNumber,
     height: u32,
     count: u64,
@@ -444,10 +447,10 @@ pub const Txn = struct {
         return number;
     }
 
-    /// Read access to a page: through the memory map in read transactions,
-    /// through the cache (writable) in write transactions.
+    /// Read access to a page: as of the snapshot in read transactions,
+    /// the newest version (writable) in write transactions.
     fn fetch(self: *Txn, number: PageNumber) !Page {
-        return if (self.write) self.pager().get(number) else self.pager().getReadOnly(number);
+        return if (self.snapshot) |snapshot| self.pager().getSnapshot(snapshot, number) else self.pager().get(number);
     }
 
     fn getLeaf(self: *Txn, number: PageNumber) !Page {
@@ -705,6 +708,7 @@ pub const Txn = struct {
 
     fn finish(self: *Txn) void {
         const store = self.store;
+        if (self.snapshot) |snapshot| store.pager.endSnapshot(snapshot);
         if (self.write) store.writer = false else store.readers -= 1;
         store.allocator.free(self.scratch);
         store.allocator.destroy(self);

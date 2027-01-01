@@ -73,7 +73,8 @@ pub const Store = struct {
     allocator: std.mem.Allocator,
     env: *Env,
     dbi: Dbi,
-    active: bool = false,
+    writer: bool = false,
+    readers: u32 = 0,
 
     pub fn open(config: api.Config) api.Error!*Store {
         if (!config.create) {
@@ -107,20 +108,21 @@ pub const Store = struct {
     }
 
     pub fn close(self: *Store) void {
-        std.debug.assert(!self.active);
+        std.debug.assert(!self.writer and self.readers == 0);
         mdb_env_close(self.env);
         self.allocator.destroy(self);
     }
 
     pub fn begin(self: *Store, mode: api.Mode) api.Error!*Txn {
-        if (self.active) return error.TransactionActive;
+        // LMDB would block this thread for ever on its writer lock.
+        if (mode == .write and self.writer) return error.TransactionActive;
         var txn_opt: ?*MdbTxn = null;
         try check(mdb_txn_begin(self.env, null, if (mode == .read) mdb_rdonly else 0, &txn_opt));
         const raw = txn_opt orelse return error.StorageFailure;
         errdefer mdb_txn_abort(raw);
         const txn = try self.allocator.create(Txn);
         txn.* = .{ .store = self, .txn = raw, .write = mode == .write };
-        self.active = true;
+        if (mode == .write) self.writer = true else self.readers += 1;
         return txn;
     }
 };
@@ -183,7 +185,7 @@ pub const Txn = struct {
 
     fn finish(self: *Txn) void {
         const store = self.store;
-        store.active = false;
+        if (self.write) store.writer = false else store.readers -= 1;
         store.allocator.destroy(self);
     }
 };

@@ -128,7 +128,7 @@ the main file is authoritative: the log is reset.
 
 An in-memory **index** maps each page to its committed frames in order, so
 lookups can be bounded by a snapshot (`findCommitted(page, snapshot)`), which
-the transaction manager will use for snapshot readers.
+`Pager.getSnapshot` uses for readers.
 
 **Checkpoint** copies the latest committed frame of each page into the main
 file, then empties the log:
@@ -176,9 +176,19 @@ truncation.
   automatically once the log holds `autocheckpoint_frames` frames. A failed
   automatic checkpoint does not fail the commit; it is reported in
   `last_checkpoint_error` and retried after the next commit.
-- `commit`, `rollback` and `checkpoint` need every page released
+- `commit`, `rollback` and `checkpoint` need every page of the writer released
   (`error.PagePinned`); `checkpoint` also needs no open changes
   (`error.TransactionActive`).
+- `beginSnapshot()` fixes the last commit for a reader: the number of
+  committed frames and the page count. `getSnapshot(snapshot, n)` returns the
+  newest version of a page below that frame, or the one in the main file.
+  Such versions never change, so they live in a cache of their own, keyed by
+  log frame or page number: the writer changes its copy of a page while
+  readers keep theirs pinned.
+- Only `checkpoint` writes the main file and restarts the log, so it fails
+  with `error.SnapshotActive` while a snapshot is open and with
+  `error.PagePinned` while a page from a snapshot or from the memory map is
+  in use. An automatic checkpoint waits for a commit with no reader instead.
 - Page handles expose `payload()` (the bytes after the page header, which
   storage engines own), `markDirty()` and `release()`.
 
@@ -237,8 +247,11 @@ re-read from uncommitted frames (caught by its regression test).
 
 ## Limitations
 
-- Single-threaded. Snapshot lookups exist in the log index, but concurrent
-  readers arrive with the transaction manager (M2).
+- Single-threaded: readers and the writer may be open at the same time, but
+  nothing locks the shared state. Locks arrive with the transaction manager
+  (M2).
+- A checkpoint waits for every reader. Copying only the frames that the
+  oldest reader no longer needs would bound the log under constant reads.
 - `synchronous = off` gives no crash guarantees and is not crash-tested.
 - Checkpoints are always full and run in the writer's thread; there are no
   passive or incremental checkpoints yet.

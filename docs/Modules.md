@@ -108,7 +108,8 @@ Depends on: `format.zig`, `vfs.zig`. Details:
 
 [src/pager/pager.zig](../src/pager/pager.zig). `Pager.create` and `Pager.open` take a
 main file and a log file as `vfs.File` values. The pager hands out pinned `Page`
-handles (`get`, `getReadOnly`, `allocate`, `free`), and makes changes atomic and durable
+handles (`get`, `getReadOnly`, `allocate`, `free`), serves readers a fixed commit
+(`beginSnapshot`, `getSnapshot`, `endSnapshot`), and makes changes atomic and durable
 through the log (`commit`, `rollback`, `checkpoint`). `Options` sets the page size, cache
 size, `synchronous` level, automatic checkpoint threshold and the memory-map size. The
 pager is not thread-safe.

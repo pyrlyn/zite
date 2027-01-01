@@ -74,8 +74,11 @@ Rules every engine follows (the full contract is in [[docs/storage#How it works]
 
 - Keys are 1 to 511 bytes (`max_key_len`) and ordered bytewise. Other lengths return
   `error.InvalidKey`.
-- One transaction at a time per store; a second `begin` returns
-  `error.TransactionActive`.
+- One write transaction at a time; a second `begin(.write)` returns
+  `error.TransactionActive`. Read transactions may be open next to it and keep seeing the
+  last commit before their `begin`. Keep them short: the ZID Engine cannot empty its log
+  while one is open.
+- Calls on one store must not overlap between threads.
 - Slices returned by `get` and by cursor moves stay valid until the next call on the
   same transaction or cursor, or until the transaction ends.
 - Close every cursor before `commit` or `abort`; `commit` returns `error.CursorsOpen`
