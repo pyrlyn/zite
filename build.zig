@@ -3,12 +3,17 @@
 //! Steps:
 //!   zig build        builds the static library into zig-out/lib
 //!   zig build test   runs every unit test reachable from src/root.zig
+//!   zig build coverage  runs them and reports which lines ran
 //!
 //! Later milestones add build options here for selecting modules
 //! (storage engines, type packs, SQLite compatibility); see docs/plan.md.
 
 const std = @import("std");
 const manifest = @import("build.zig.zon");
+
+/// `zig build coverage` fails below this. From the v0.1 exit criteria in
+/// docs/plan.md.
+const coverage_minimum_percent = 85;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -54,6 +59,26 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_unit_tests.step);
+
+    // Line coverage of the unit tests (see tools/coverage/test_runner.zig).
+    const coverage_step = b.step("coverage", "Report line coverage of the unit tests in zig-out/coverage (x86-64 Linux)");
+    if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) {
+        const coverage_tests = b.addTest(.{
+            .name = "coverage",
+            .root_module = zite_module,
+            .test_runner = .{ .path = b.path("tools/coverage/test_runner.zig"), .mode = .simple },
+            .use_llvm = true,
+        });
+        const run_coverage = b.addRunArtifact(coverage_tests);
+        run_coverage.setCwd(b.path("."));
+        run_coverage.addArg(b.fmt("{d}", .{coverage_minimum_percent}));
+        for ([_][]const u8{ "summary.md", "lcov.info" }) |name| {
+            const install = b.addInstallFile(run_coverage.addOutputFileArg(name), b.fmt("coverage/{s}", .{name}));
+            coverage_step.dependOn(&install.step);
+        }
+    } else {
+        coverage_step.dependOn(&b.addFail("coverage needs an x86-64 Linux target").step);
+    }
 
     // Storage engine benchmark (always optimized; see bench/README.md).
     const bench_module = b.createModule(.{

@@ -52,7 +52,7 @@ Split into PRs:
 | `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ☑ merged (#4) |
 | `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints; round 3: interleaved CRC-32C, map-backed cache fills, quieter benchmark phases. Open: ZID scan and random-load gap to LMDB, overflow pages | ☑ merged (#5); edge-case conformance tests ☑ merged (#6); ZID speed round 3 ◐ in review (#7) |
 | `m1/btree` | `storage-rel` trees over the storage API (docs/storage-rel.md): insert, delete, seek, range scan, structural integrity check, property tests, crash tests with fault injection. Open: overflow pages (question 23), the tree key layout (question 29) | ◐ in review |
-| `m1/coverage` | Coverage job in CI | ☐ |
+| `m1/coverage` | Coverage job in CI (`zig build coverage`, docs/Build.md), fuzz corpus | ◐ in review |
 
 Format decisions taken in `m1/pager` (open questions 3 and 4, revisable
 until v1.0): no on-disk compatibility promise, the header's format version

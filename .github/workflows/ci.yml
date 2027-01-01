@@ -54,6 +54,22 @@ jobs:
         run: mise run bench:build
       - name: Fuzz (bounded)
         run: mise run fuzz
+  coverage:
+    name: Line coverage (ubuntu-24.04)
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned toolchain
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: true
+      - name: Unit tests with line coverage
+        run: mise run coverage
+      - name: Show the coverage on the run page
+        run: cat zig-out/coverage/summary.md >> "$GITHUB_STEP_SUMMARY"
   macos:
     name: Build and test (macos-15)
     needs: linux
@@ -79,6 +95,7 @@ jobs:
     needs:
       - lint
       - linux
+      - coverage
       - macos
     if: always() && github.event_name == 'workflow_dispatch'
     permissions:

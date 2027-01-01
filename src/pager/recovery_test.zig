@@ -14,6 +14,8 @@
 //!      point the log was synced (a checkpoint), or the in-flight one.
 //! 3. The recovered database accepts new transactions and survives a
 //!    second reopen.
+//! 4. Both times every page is whole and is either live or on the freelist,
+//!    never both (`checkIntegrity`).
 
 const std = @import("std");
 const format = @import("format.zig");
@@ -66,6 +68,30 @@ const State = struct {
         return true;
     }
 };
+
+/// Reads every page of the database: each has a valid checksum and is either
+/// a live page or on the freelist exactly once.
+fn checkIntegrity(pager: *Pager) !void {
+    var is_free = try std.DynamicBitSetUnmanaged.initEmpty(testing.allocator, pager.pageCount());
+    defer is_free.deinit(testing.allocator);
+    var next = pager.header.freelist_head;
+    for (0..pager.freePageCount()) |_| {
+        // A repeated page means a chain with a cycle.
+        if (next == format.null_page or next >= pager.pageCount() or is_free.isSet(next)) return error.CorruptFreelist;
+        is_free.set(next);
+        var page = try pager.get(next);
+        defer page.release();
+        next = format.FreelistPage.next(page.bytes());
+    }
+    if (next != format.null_page) return error.CorruptFreelist;
+    var number: PageNumber = 1;
+    while (number < pager.pageCount()) : (number += 1) {
+        var page = try pager.get(number);
+        defer page.release();
+        const expected: format.PageType = if (is_free.isSet(number)) .freelist else pager_mod.test_page_type;
+        try testing.expectEqual(expected, page.pageType());
+    }
+}
 
 const Scenario = struct {
     random: std.Random,
@@ -150,6 +176,7 @@ const Scenario = struct {
         var pager = try self.files.open(self.options());
         defer pager.deinit();
         try self.expectAllowedState(&pager);
+        try checkIntegrity(&pager);
 
         // The recovered database keeps working.
         const seed = self.random.int(u64);
@@ -164,6 +191,7 @@ const Scenario = struct {
         var again = try pager.get(number);
         defer again.release();
         try testing.expect(try pager_mod.matchesPattern(again.payload(), seed));
+        try checkIntegrity(&pager);
     }
 
     /// Runs one random transaction, then commits it (or, rarely, rolls it
