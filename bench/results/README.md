@@ -12,7 +12,10 @@ Raw numbers: [storage.md](storage.md) / [storage.json](storage.json) (round 3, 3
 - Every commit is fully durable (F_FULLFSYNC on macOS for both engines).
 - Phases: load (100 000 puts per commit), mixed (200 000 ops, half random
   reads and half random overwrites, 1 000 per commit), full cursor scan,
-  single (200 one-put commits, p50/p99).
+  single (200 one-put commits, p50/p99). The runner now ends with a delete
+  phase (nine of ten loaded keys in random order, 100 000 deletes per
+  commit) and reports the file size before and after every phase. The
+  results here are from before that phase and have no numbers for it.
 - ZID: 64 MiB page cache; 4 KiB pages for 100 B values, 8 KiB pages for
   1 KiB values; memory-mapped reads on. LMDB: defaults, whole-file map.
 - Each cell below is the median of 3 runs, with (min-max). Round 1 is one run.

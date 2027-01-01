@@ -33,6 +33,7 @@ What exists in the code today:
 | Pager: transactional page access over the cache and the log | Implemented | [[storage-format#Pager (`src/pager/pager.zig`)\|Pager]] |
 | Storage layer: one ordered key-value interface with transactions and cursors | Implemented | [[docs/storage\|Storage layer]] |
 | LMDB Engine (default) and ZID Engine (Zite's own B+tree over the pager) | Implemented | [[docs/storage\|Storage layer]] |
+| storage-rel trees: the ordered stores behind tables and indexes (keys and values are bytes; no rows or types yet) | Implemented | [[storage-rel\|storage-rel trees]] |
 | Storage benchmark: LMDB Engine against ZID Engine | Implemented | [bench/results/README.md](../bench/results/README.md) |
 
 What does not exist yet, and is planned in [plan.md](plan.md):
@@ -55,6 +56,7 @@ What does not exist yet, and is planned in [plan.md](plan.md):
 - `vfs`: the virtual file layer;
 - `pager`: the page format, page cache, write-ahead log and the `Pager` type;
 - `storage`: the key-value storage layer (`Store`, `Txn`, `Cursor`, `Range`);
+- `rel`: the storage-rel trees (`Tree`, `Cursor`, `Range`, `checkIntegrity`);
 - `version_string` and `version`, taken from `build.zig.zon`.
 
 [[Usage]] shows how to call the storage layer.

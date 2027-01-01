@@ -38,13 +38,17 @@ description = "Run Zig's integrated fuzzer over every fuzz test for a bounded nu
 # __sanitizer_cov_* symbols).
 run = "zig build test --fuzz=50000 -Doptimize=ReleaseSafe -Dlmdb=false"
 
+[tasks.coverage]
+description = "Run the unit tests and report line coverage in zig-out/coverage (x86-64 Linux)"
+run = ["zig build coverage", "cat zig-out/coverage/summary.md"]
+
 [tasks."fmt"]
 description = "Format Zig and CUE sources in place"
-run = ["zig fmt build.zig build.zig.zon src", "cue fmt ./ci/cue"]
+run = ["zig fmt build.zig build.zig.zon src tools", "cue fmt ./ci/cue"]
 
 [tasks."fmt:check"]
 description = "Fail if any Zig or CUE source is not formatted"
-run = ["zig fmt --check build.zig build.zig.zon src", "cue fmt --check ./ci/cue"]
+run = ["zig fmt --check build.zig build.zig.zon src tools", "cue fmt --check ./ci/cue"]
 
 [tasks."ci:gen"]
 description = "Regenerate .github/workflows from the CUE sources in ci/cue"

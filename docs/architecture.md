@@ -80,7 +80,8 @@ Non-goals (for v0.x):
 | `src/storage/vector/` | `storage-vector` with HNSW | M6 |
 | `src/storage/graph/` | `storage-graph` | M7 |
 | `modules/sqlite-compat/` | Dialect, file import, `sqlite3_*` shim | M8 |
-| `tests/` | sqllogictest files, fuzz corpora, crash and concurrency tests | M1 onward |
+| `tools/coverage/` | Test runner that reports line coverage (done) | M1 |
+| `tests/` | sqllogictest files, crash and concurrency tests | M1 onward |
 
 ## Core components
 
@@ -186,7 +187,8 @@ Tables declare their engine: `CREATE TABLE t (...) USING graph`. Without
 ### Engines
 
 - **storage-rel** (default): B+tree row store keyed by primary key (or a
-  hidden row id), with B+tree secondary indexes.
+  hidden row id), with B+tree secondary indexes. Its trees exist
+  ([[storage-rel|storage-rel trees]]); rows and indexes on them come in M2.
 - **storage-vector**: vector columns with exact search and HNSW ANN search,
   metrics L2, cosine and inner product.
 - **storage-graph**: nodes and edges with adjacency indexes and traversal

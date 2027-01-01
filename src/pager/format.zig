@@ -493,6 +493,47 @@ test "page size validation" {
     try testing.expect(!isValidPageSize(default_page_size + 1));
 }
 
+/// An input a fuzz test starts from, and what it leads to. The files come
+/// from scripts/make_fuzz_corpus.py.
+fn Seed(comptime Outcome: type) type {
+    return struct { input: []const u8, outcome: Outcome };
+}
+
+fn inputs(comptime seeds: anytype) [seeds.len][]const u8 {
+    var all: [seeds.len][]const u8 = undefined;
+    for (seeds, &all) |seed, *input| input.* = seed.input;
+    return all;
+}
+
+const header_seeds = [_]Seed(?DatabaseHeader.DecodeError){
+    .{ .input = @embedFile("fuzz_corpus/header-valid.bin"), .outcome = null },
+    .{ .input = @embedFile("fuzz_corpus/header-largest-page.bin"), .outcome = null },
+    .{ .input = @embedFile("fuzz_corpus/header-bad-magic.bin"), .outcome = error.NotADatabase },
+    .{ .input = @embedFile("fuzz_corpus/header-newer-version.bin"), .outcome = error.UnsupportedFormatVersion },
+    .{ .input = @embedFile("fuzz_corpus/header-bad-page-size.bin"), .outcome = error.InvalidPageSize },
+    .{ .input = @embedFile("fuzz_corpus/header-freelist-past-end.bin"), .outcome = error.CorruptHeader },
+    .{ .input = @embedFile("fuzz_corpus/header-freelist-without-head.bin"), .outcome = error.CorruptHeader },
+};
+
+const page_seeds = [_]Seed(?PageError){
+    .{ .input = @embedFile("fuzz_corpus/page-valid.bin"), .outcome = null },
+    .{ .input = @embedFile("fuzz_corpus/page-misdirected.bin"), .outcome = error.MisdirectedPage },
+    .{ .input = @embedFile("fuzz_corpus/page-flipped-bit.bin"), .outcome = error.ChecksumMismatch },
+    .{ .input = @embedFile("fuzz_corpus/page-zeroed.bin"), .outcome = error.ChecksumMismatch },
+};
+
+test "the fuzz corpus reaches every outcome of the header and page checks" {
+    for (header_seeds) |seed| {
+        const result = DatabaseHeader.decode(seed.input);
+        if (seed.outcome) |expected| try testing.expectError(expected, result) else _ = try result;
+    }
+    for (page_seeds) |seed| {
+        const number = std.mem.readInt(PageNumber, seed.input[min_page_size..][0..4], .little);
+        const result = verify(seed.input[0..min_page_size], number);
+        if (seed.outcome) |expected| try testing.expectError(expected, result) else _ = try result;
+    }
+}
+
 fn fuzzHeaderDecode(_: void, smith: *testing.Smith) anyerror!void {
     var probe: [DatabaseHeader.probe_size]u8 = undefined;
     smith.bytes(&probe);
@@ -504,7 +545,7 @@ fn fuzzHeaderDecode(_: void, smith: *testing.Smith) anyerror!void {
 }
 
 test "fuzz: database header decode never crashes" {
-    try testing.fuzz({}, fuzzHeaderDecode, .{});
+    try testing.fuzz({}, fuzzHeaderDecode, .{ .corpus = &comptime inputs(header_seeds) });
 }
 
 fn fuzzVerify(_: void, smith: *testing.Smith) anyerror!void {
@@ -517,7 +558,7 @@ fn fuzzVerify(_: void, smith: *testing.Smith) anyerror!void {
 }
 
 test "fuzz: page verify never crashes" {
-    try testing.fuzz({}, fuzzVerify, .{});
+    try testing.fuzz({}, fuzzVerify, .{ .corpus = &comptime inputs(page_seeds) });
 }
 
 fn fuzzHeaderRoundTrip(_: void, smith: *testing.Smith) anyerror!void {
@@ -540,5 +581,8 @@ fn fuzzHeaderRoundTrip(_: void, smith: *testing.Smith) anyerror!void {
 }
 
 test "fuzz: database header encode/decode round-trips" {
-    try testing.fuzz({}, fuzzHeaderRoundTrip, .{});
+    try testing.fuzz({}, fuzzHeaderRoundTrip, .{ .corpus = &.{
+        @embedFile("fuzz_corpus/round-trip-smallest.bin"),
+        @embedFile("fuzz_corpus/round-trip-largest.bin"),
+    } });
 }

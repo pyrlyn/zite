@@ -219,6 +219,7 @@ fn modelCheck(engine: api.EngineKind, mmap_reads: bool) !void {
         var count: usize = 0;
         while (try range.next()) |entry| : (count += 1) try testing.expectEqualSlices(u8, &live.items[100 + count], entry.key);
         try testing.expectEqual(100, count);
+        try testing.expectEqual(@as(u64, live.items.len), try txn.checkIntegrity(testing.allocator));
     }
 }
 
@@ -552,6 +553,7 @@ fn expectRound(txn: api.Txn, round: u64) !void {
     var expected: u64 = 0;
     for (0..snapshot_keys) |i| expected += @intFromBool((i + round) % 11 != 0);
     try testing.expectEqual(expected, n);
+    try testing.expectEqual(expected, try txn.checkIntegrity(testing.allocator));
 }
 
 const max_round_value = 90;
