@@ -30,7 +30,10 @@ DATASETS = [("10M x 100 B", 10_000_000, 100, 4096), ("2M x 1 KiB", 2_000_000, 10
 LOAD_BATCH = 100_000
 MIXED_OPS = 200_000
 SINGLE_COMMITS = 200
-PHASES = [("load", LOAD_BATCH), ("mixed", MIXED_OPS), ("scan", 0), ("single", SINGLE_COMMITS)]
+DELETE_BATCH = 100_000
+# "delete" goes last: it removes nine of ten loaded keys.
+PHASES = [("load", LOAD_BATCH), ("mixed", MIXED_OPS), ("scan", 0), ("single", SINGLE_COMMITS),
+          ("delete", DELETE_BATCH)]
 SIDE_SUFFIXES = ["", "-lock", "-wal"]
 MIB = 1 << 20
 # Pause after flushing dirty pages before each phase, so writeback left by
@@ -90,8 +93,10 @@ def run_all(runs, data_dir):
                 remove_db(path)
                 try:
                     for phase, param in PHASES:
+                        size_before = total_size(path)
                         r = run_phase(engine, path, phase, records, value, param, page_size)
-                        r.update(dataset=name, run=run, file_bytes=total_size(path))
+                        r.update(dataset=name, run=run, file_bytes_before=size_before,
+                                 file_bytes=total_size(path))
                         results.append(r)
                         print(json.dumps(r), flush=True)
                 finally:
@@ -114,15 +119,17 @@ def write_reports(runs, results):
     with open(OUT_PREFIX + ".md", "w") as f:
         f.write(f"Machine: {machine}. Runs: {runs}. Every commit uses full durability. "
                 "Each cell: median (min-max).\n\n")
-        f.write("| Dataset | Phase | Engine | ops/s | p50 us | p99 us | peak RSS MiB | files MiB |\n")
-        f.write("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |\n")
+        f.write("| Dataset | Phase | Engine | ops/s | p50 us | p99 us | peak RSS MiB | "
+                "files before MiB | files after MiB |\n")
+        f.write("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
         for (dataset, phase, engine), rs in groups.items():
             def cell(key, scale=1.0):
                 med, lo, hi = spread([x[key] / scale for x in rs])
                 return f"{med:.0f} ({lo:.0f}-{hi:.0f})"
             lat = f"{cell('p50_us')} | {cell('p99_us')}" if phase == "single" else "- | -"
             f.write(f"| {dataset} | {phase} | {engine} | {cell('ops_per_sec')} | {lat} | "
-                    f"{cell('max_rss_bytes', MIB)} | {cell('file_bytes', MIB)} |\n")
+                    f"{cell('max_rss_bytes', MIB)} | {cell('file_bytes_before', MIB)} | "
+                    f"{cell('file_bytes', MIB)} |\n")
 
 
 if __name__ == "__main__":

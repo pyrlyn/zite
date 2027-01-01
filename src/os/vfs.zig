@@ -63,6 +63,9 @@ pub const File = struct {
         length: *const fn (ptr: *anyopaque) Error!u64,
         /// Truncates or zero-extends the file to `new_length` bytes.
         setLength: *const fn (ptr: *anyopaque, new_length: u64) Error!void,
+        /// Fills `buffer` with random bytes, for values that must differ
+        /// from what a file held before (the log's salt).
+        random: *const fn (ptr: *anyopaque, buffer: []u8) void,
         /// Maps the first `length` bytes read-only, or returns null if
         /// the file cannot be mapped (in-memory files, unsupported systems).
         map: ?*const fn (ptr: *anyopaque, length: usize) ?Mapping = null,
@@ -98,6 +101,11 @@ pub const File = struct {
 
     pub fn setLength(file: File, new_length: u64) Error!void {
         return file.vtable.setLength(file.ptr, new_length);
+    }
+
+    /// See `VTable.random`.
+    pub fn random(file: File, buffer: []u8) void {
+        file.vtable.random(file.ptr, buffer);
     }
 };
 
@@ -184,6 +192,7 @@ pub const OsFile = struct {
         .sync = sync,
         .length = length,
         .setLength = setLength,
+        .random = random,
         .map = mapFile,
     };
 
@@ -229,6 +238,10 @@ pub const OsFile = struct {
         const self = fromPtr(ptr);
         self.handle.setLength(self.io, new_length) catch |err| return mapIoError(err);
     }
+
+    fn random(ptr: *anyopaque, buffer: []u8) void {
+        fromPtr(ptr).io.random(buffer);
+    }
 };
 
 /// An in-memory file that models durability, for crash and fault tests.
@@ -246,6 +259,11 @@ pub const MemFile = struct {
     unsynced: std.ArrayList(PendingWrite) = .empty,
     faults: Faults = .{},
     stats: Stats = .{},
+    /// Source of `File.random`. Seeded with a constant, so a test that fails
+    /// for one seed fails again.
+    prng: std.Random.DefaultPrng = .init(prng_seed),
+
+    const prng_seed: u64 = 0x5A17;
 
     /// Granularity at which a power loss can tear a write. 512 bytes is the
     /// smallest sector size disks report, so it is the worst case.
@@ -329,6 +347,7 @@ pub const MemFile = struct {
         .sync = sync,
         .length = length,
         .setLength = setLength,
+        .random = random,
     };
 
     fn fromPtr(ptr: *anyopaque) *MemFile {
@@ -379,6 +398,10 @@ pub const MemFile = struct {
     fn setLength(ptr: *anyopaque, new_length: u64) Error!void {
         const self = fromPtr(ptr);
         try self.resize(new_length);
+    }
+
+    fn random(ptr: *anyopaque, buffer: []u8) void {
+        fromPtr(ptr).prng.random().bytes(buffer);
     }
 
     fn resize(self: *MemFile, new_length: u64) Error!void {

@@ -1,10 +1,10 @@
 // Main CI workflow: formatting, generated-workflow drift, build and tests.
 //
-// Order: lint, then Linux, then macOS; a failed job stops the rest. A pull
-// request starts CI once, when it is opened or marked ready for review. After
-// that a `/ci` comment starts it (ci-command.cue), and manual-result copies the
-// result to the commit, because GitHub does not show such a run on the pull
-// request.
+// Order: lint, then Linux, then coverage and macOS side by side; a failed job
+// stops the jobs after it. A pull request starts CI once, when it is opened or
+// marked ready for review. After that a `/ci` comment starts it
+// (ci-command.cue), and manual-result copies the result to the commit, because
+// GitHub does not show such a run on the pull request.
 package ci
 
 import (
@@ -43,6 +43,16 @@ workflows: ci: {
 				{name: "Fuzz (bounded)", run: "mise run fuzz"},
 			]])
 		}
+		coverage: {
+			name:              "Line coverage (\(_runners.linux))"
+			needs:             "linux"
+			"runs-on":         _runners.linux
+			"timeout-minutes": _jobTimeoutMinutes
+			steps: list.Concat([_setupSteps, [
+				{name: "Unit tests with line coverage", run: "mise run coverage"},
+				{name: "Show the coverage on the run page", run: "cat zig-out/coverage/summary.md >> \"$GITHUB_STEP_SUMMARY\""},
+			]])
+		}
 		macos: {
 			name:              "Build and test (\(_runners.macos))"
 			needs:             "linux"
@@ -50,7 +60,7 @@ workflows: ci: {
 			"timeout-minutes": _jobTimeoutMinutes
 			steps:             list.Concat([_setupSteps, _testSteps])
 		}
-		"manual-result": pipeline.#ManualResult & {needs: ["lint", "linux", "macos"]}
+		"manual-result": pipeline.#ManualResult & {needs: ["lint", "linux", "coverage", "macos"]}
 	}
 }
 

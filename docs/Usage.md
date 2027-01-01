@@ -74,8 +74,11 @@ Rules every engine follows (the full contract is in [[docs/storage#How it works]
 
 - Keys are 1 to 511 bytes (`max_key_len`) and ordered bytewise. Other lengths return
   `error.InvalidKey`.
-- One transaction at a time per store; a second `begin` returns
-  `error.TransactionActive`.
+- One write transaction at a time; a second `begin(.write)` returns
+  `error.TransactionActive`. Read transactions may be open next to it and keep seeing the
+  last commit before their `begin`. Keep them short: the ZID Engine cannot empty its log
+  while one is open.
+- Calls on one store must not overlap between threads.
 - Slices returned by `get` and by cursor moves stay valid until the next call on the
   same transaction or cursor, or until the transaction ends.
 - Close every cursor before `commit` or `abort`; `commit` returns `error.CursorsOpen`
@@ -83,6 +86,36 @@ Rules every engine follows (the full contract is in [[docs/storage#How it works]
 - Writing in a read transaction returns `error.ReadOnly`.
 - `next` and `prev` on a fresh cursor act like `first` and `last`. After a move returns
   `null`, seek again before moving.
+
+`checkIntegrity(allocator)` on a transaction checks the whole store and returns the
+number of entries, or `error.Corrupt`; see [[docs/storage#Integrity check]].
+
+## Trees
+
+`zite.rel` ([src/storage/rel/tree.zig](../src/storage/rel/tree.zig)) splits a store into
+separate ordered trees, each picked by a number of your choice from 1 up. SQL tables and
+indexes will be such trees. With the `store` from above:
+
+```zig
+const rel = zite.rel;
+
+const txn = try store.begin(.write);
+const people = try rel.Tree.init(txn, 1);
+const by_name = try rel.Tree.init(txn, 2);
+try people.insert("0001", "Ada"); // error.KeyExists if the key is taken
+try by_name.insert("Ada", "0001");
+
+var range = try people.range("0001", "0100");
+while (try range.next()) |entry| {
+    _ = entry.key; // without the tree id
+}
+range.close();
+try txn.commit(); // both trees or neither
+```
+
+Do not mix trees with direct `txn.put` calls in one store: an entry outside every tree
+fails `rel.checkIntegrity`. Keys of a tree are 1 to 507 bytes. The layout and all limits
+are in [[storage-rel]].
 
 ## Configuration
 
@@ -129,6 +162,8 @@ no conversion.
   (`error.MapFull`).
 - Both engines: single process, one transaction at a time. There are no named
   sub-databases, duplicate keys or nested transactions.
+
+- Trees: 4 bytes of every key go to the tree id, see [[storage-rel#Limits]].
 
 The full list is in [[docs/storage#Limitations]].
 

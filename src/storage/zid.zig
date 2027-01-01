@@ -24,14 +24,19 @@
 //!
 //! Page 1 is the meta page: root page, tree height and entry count.
 //!
-//! Limitations: no page merge on delete (empty leaves stay in the tree),
-//! no overflow pages (see `maxEntrySize`), one transaction at a time.
+//! A delete that leaves a node nearly empty merges it with a neighbour if
+//! both fit on one page; an empty leaf is always freed. The pager cuts free
+//! pages off the end of the file at a checkpoint.
+//!
+//! Limitations: no overflow pages (see `maxEntrySize`), calls from one
+//! thread at a time.
 
 const std = @import("std");
 const api = @import("api.zig");
 const vfs = @import("../os/vfs.zig");
 const pager_mod = @import("../pager/pager.zig");
 const format = @import("../pager/format.zig");
+const zid_check = @import("zid_check.zig");
 
 const Pager = pager_mod.Pager;
 const Page = pager_mod.Page;
@@ -43,7 +48,7 @@ pub const meta_page_type: PageType = @fromBackingInt(first_engine_type);
 pub const leaf_page_type: PageType = @fromBackingInt(first_engine_type + 1);
 pub const branch_page_type: PageType = @fromBackingInt(first_engine_type + 2);
 
-const meta_page: PageNumber = 1;
+pub const meta_page: PageNumber = 1;
 const meta_magic: u32 = 0x3144495A; // "ZID1"
 const meta_version: u32 = 1;
 const meta_magic_offset = 0;
@@ -52,20 +57,26 @@ const meta_root_offset = 8;
 const meta_height_offset = 12;
 const meta_count_offset = 16;
 
-const count_offset = 0;
-const cell_start_offset = 2;
-const garbage_offset = 4;
-const child_offset = 8;
-const node_header_size = 12;
-const slot_size = 2;
-const leaf_cell_header = 4;
-const branch_cell_header = 6;
-const branch_child_in_cell = 2;
-const leaf_value_len_in_cell = 2;
+// The node layout above; zid_check.zig reads it too.
+pub const count_offset = 0;
+pub const cell_start_offset = 2;
+pub const garbage_offset = 4;
+pub const reserved_offset = 6;
+pub const child_offset = 8;
+pub const node_header_size = 12;
+pub const slot_size = 2;
+pub const leaf_cell_header = 4;
+pub const branch_cell_header = 6;
+pub const branch_child_in_cell = 2;
+pub const leaf_value_len_in_cell = 2;
 /// Split bound: an entry may take at most 1/3 of a node, so any split of a
 /// full node plus one entry leaves both halves within a page.
 const entry_fraction = 3;
 pub const max_height = 16;
+/// A delete that leaves less than 1/4 of a node in use tries to merge it. A
+/// split leaves about half on both sides, so a merged page is far from the
+/// next merge, and a split page too.
+const merge_fraction = 4;
 
 const wal_suffix = "-wal";
 const max_path_len = 4096;
@@ -114,6 +125,9 @@ fn branchCellChild(p: []const u8, i: usize) PageNumber {
 fn branchChild(p: []const u8, i: usize) PageNumber {
     if (i == 0) return rd32(p, child_offset);
     return branchCellChild(p, i - 1);
+}
+fn setBranchChild(p: []u8, i: usize, child: PageNumber) void {
+    wr32(p, if (i == 0) child_offset else slotAt(p, i - 1) + branch_child_in_cell, child);
 }
 fn freeSpace(p: []const u8) usize {
     return rd16(p, cell_start_offset) - (node_header_size + slot_size * cellCount(p));
@@ -205,6 +219,24 @@ fn compact(p: []u8, scratch: []u8, leaf: bool) void {
     }
 }
 
+/// Bytes of a node that slots and live cells take. A merge needs the sum of
+/// both nodes to fit in `nodeCapacity`.
+fn usedSpace(p: []const u8) usize {
+    return p.len - rd16(p, cell_start_offset) - rd16(p, garbage_offset) + slot_size * cellCount(p);
+}
+fn nodeCapacity(p: []const u8) usize {
+    return p.len - node_header_size;
+}
+
+/// Removes child `i` and one separator next to it. The keys the child was
+/// for now belong to its left neighbour, or to the right one if it was the
+/// leftmost child. The branch must have a separator.
+fn removeChild(p: []u8, i: usize) void {
+    if (i == 0) wr32(p, child_offset, branchCellChild(p, 0));
+    const cell = i -| 1;
+    removeCell(p, cell, branch_cell_header + branchKey(p, cell).len);
+}
+
 fn makeRoom(p: []u8, need: usize, scratch: []u8, leaf: bool) bool {
     if (freeSpace(p) >= need) return true;
     if (freeSpace(p) + rd16(p, garbage_offset) < need) return false;
@@ -234,8 +266,9 @@ pub fn maxEntrySize(page_size: u32) usize {
 
 pub const Store = struct {
     allocator: std.mem.Allocator,
-    main: vfs.OsFile,
-    wal: vfs.OsFile,
+    /// The files `open` opened, closed with the store. Null when the caller
+    /// brought its own (`openFiles`).
+    files: ?Files,
     pager: Pager,
     root: PageNumber,
     height: u32,
@@ -243,6 +276,32 @@ pub const Store = struct {
     max_entry: usize,
     writer: bool = false,
     readers: u32 = 0,
+
+    const Files = struct { main: vfs.OsFile, wal: vfs.OsFile };
+
+    /// Opens the store on files the caller owns and keeps alive until after
+    /// `close`, for example `vfs.MemFile` in crash tests. An empty `main` is
+    /// a new database. `config.path` is not used.
+    pub fn openFiles(config: api.Config, main: vfs.File, wal: vfs.File) api.Error!*Store {
+        const self = try allocStore(config, null);
+        errdefer config.allocator.destroy(self);
+        self.attach(config, main, wal, false) catch |err| return mapError(err);
+        return self;
+    }
+
+    fn allocStore(config: api.Config, files: ?Files) !*Store {
+        const self = try config.allocator.create(Store);
+        self.* = .{
+            .allocator = config.allocator,
+            .files = files,
+            .pager = undefined,
+            .root = 0,
+            .height = 0,
+            .count = 0,
+            .max_entry = 0,
+        };
+        return self;
+    }
 
     pub fn open(config: api.Config) api.Error!*Store {
         return openInner(config) catch |err| mapError(err);
@@ -266,18 +325,15 @@ pub const Store = struct {
         var wal = try vfs.OsFile.open(config.io, cwd, wal_path, .{ .mode = .open_or_create, .lock = false });
         errdefer wal.close();
 
-        const self = try config.allocator.create(Store);
+        const self = try allocStore(config, .{ .main = main, .wal = wal });
         errdefer config.allocator.destroy(self);
-        self.* = .{
-            .allocator = config.allocator,
-            .main = main,
-            .wal = wal,
-            .pager = undefined,
-            .root = 0,
-            .height = 0,
-            .count = 0,
-            .max_entry = 0,
-        };
+        try self.attach(config, self.files.?.main.file(), self.files.?.wal.file(), created);
+        return self;
+    }
+
+    /// Opens or creates the database on `main` and `wal`. `created` is true
+    /// when this open created the main file.
+    fn attach(self: *Store, config: api.Config, main: vfs.File, wal: vfs.File, created: bool) !void {
         // `page_size` only matters for a new database (Pager.create checks
         // it); an existing one keeps its own, so an invalid value here must
         // not stop a reopen.
@@ -298,18 +354,18 @@ pub const Store = struct {
         // the first open failed) between creating the file and committing
         // the meta page. With `create`, finish it instead of refusing the
         // file as corrupt forever.
-        const empty = try self.main.file().length() == 0;
+        const empty = try main.length() == 0;
         self.pager = blk: {
-            if (created and empty) break :blk try Pager.create(config.allocator, self.main.file(), self.wal.file(), options);
+            if (created and empty) break :blk try Pager.create(config.allocator, main, wal, options);
             if (config.create and empty) {
                 // The log may still hold a committed header page (with
                 // durability off the main file write can be lost): open first.
-                break :blk Pager.open(config.allocator, self.main.file(), self.wal.file(), options) catch |err| switch (err) {
-                    error.NotADatabase => try Pager.create(config.allocator, self.main.file(), self.wal.file(), options),
+                break :blk Pager.open(config.allocator, main, wal, options) catch |err| switch (err) {
+                    error.NotADatabase => try Pager.create(config.allocator, main, wal, options),
                     else => return err,
                 };
             }
-            break :blk try Pager.open(config.allocator, self.main.file(), self.wal.file(), options);
+            break :blk try Pager.open(config.allocator, main, wal, options);
         };
         errdefer self.pager.deinit();
         if (config.create and self.pager.pageCount() <= meta_page) {
@@ -326,7 +382,6 @@ pub const Store = struct {
             if (self.height == 0 or self.height > max_height or self.root <= meta_page or self.root >= self.pager.pageCount()) return error.Corrupt;
         }
         self.max_entry = maxEntrySize(self.pager.pageSize());
-        return self;
     }
 
     /// Writes the meta page and an empty root leaf into a database that
@@ -368,8 +423,10 @@ pub const Store = struct {
         std.debug.assert(!self.writer and self.readers == 0);
         self.pager.checkpoint() catch {};
         self.pager.deinit();
-        self.wal.close();
-        self.main.close();
+        if (self.files) |*files| {
+            files.wal.close();
+            files.main.close();
+        }
         self.allocator.destroy(self);
     }
 
@@ -379,13 +436,14 @@ pub const Store = struct {
     }
 
     pub fn begin(self: *Store, mode: api.Mode) api.Error!*Txn {
-        if (self.writer or (mode == .write and self.readers != 0)) return error.TransactionActive;
+        if (mode == .write and self.writer) return error.TransactionActive;
         const txn = try self.allocator.create(Txn);
         errdefer self.allocator.destroy(txn);
         const scratch = try self.allocator.alloc(u8, self.pager.pageSize());
         txn.* = .{
             .store = self,
             .write = mode == .write,
+            .snapshot = if (mode == .write) null else self.pager.beginSnapshot(),
             .root = self.root,
             .height = self.height,
             .count = self.count,
@@ -397,6 +455,7 @@ pub const Store = struct {
 };
 
 const Path = struct {
+    /// The branches on the way, and in the end the leaf.
     pages: [max_height]PageNumber = undefined,
     indexes: [max_height]usize = undefined,
     /// True while every step so far went to the last child.
@@ -406,12 +465,20 @@ const Path = struct {
 pub const Txn = struct {
     store: *Store,
     write: bool,
+    /// What a read transaction sees; null in a write transaction.
+    snapshot: ?pager_mod.Snapshot,
     root: PageNumber,
     height: u32,
     count: u64,
     version: u64 = 0,
     held: ?Page = null,
+    /// A put or delete failed after it had begun to change the tree. The tree
+    /// of this transaction may miss entries or have lost a page, so it can
+    /// only be thrown away.
+    broken: bool = false,
     cursors: u32 = 0,
+    /// The open cursors, linked through `Cursor.next_open`.
+    open_cursors: ?*Cursor = null,
     scratch: []u8,
 
     fn release(self: *Txn) void {
@@ -440,14 +507,16 @@ pub const Txn = struct {
             path.rightmost[level] = rightmost;
             number = branchChild(p, index);
         }
+        path.pages[level] = number;
         path.rightmost[level] = rightmost;
         return number;
     }
 
-    /// Read access to a page: through the memory map in read transactions,
-    /// through the cache (writable) in write transactions.
+    /// Read access to a page: as of the snapshot in read transactions,
+    /// the newest version (writable) in write transactions.
     fn fetch(self: *Txn, number: PageNumber) !Page {
-        return if (self.write) self.pager().get(number) else self.pager().getReadOnly(number);
+        if (self.broken) return error.BrokenTransaction;
+        return if (self.snapshot) |snapshot| self.pager().getSnapshot(snapshot, number) else self.pager().get(number);
     }
 
     fn getLeaf(self: *Txn, number: PageNumber) !Page {
@@ -493,6 +562,8 @@ pub const Txn = struct {
         const right_number: PageNumber = blk: {
             var leaf = try self.getLeaf(try self.descend(key, &path));
             defer leaf.release();
+            // From here on an error leaves a half-done change behind.
+            errdefer self.broken = true;
             const p = leaf.payload();
             const bound = leafLowerBound(p, key);
             if (bound.found) {
@@ -551,6 +622,7 @@ pub const Txn = struct {
             sep_len = first_key.len;
             break :blk right.number;
         };
+        errdefer self.broken = true;
         try self.insertParent(&path, @as(isize, @intCast(level)) - 1, sep_buf[0..sep_len], right_number);
     }
 
@@ -642,20 +714,176 @@ pub const Txn = struct {
         self.release();
         var path: Path = .{};
         var leaf = try self.getLeaf(try self.descend(key, &path));
-        defer leaf.release();
-        const p = leaf.payload();
-        const bound = leafLowerBound(p, key);
-        if (!bound.found) return false;
-        self.version += 1;
-        removeCell(p, bound.index, leafCellLen(p, bound.index));
-        leaf.markDirty();
-        self.count -= 1;
+        const cells_left = blk: {
+            defer leaf.release();
+            const p = leaf.payload();
+            const bound = leafLowerBound(p, key);
+            if (!bound.found) return false;
+            self.version += 1;
+            removeCell(p, bound.index, leafCellLen(p, bound.index));
+            leaf.markDirty();
+            self.count -= 1;
+            if (self.height == 1 or !isNearlyEmpty(p)) return true;
+            break :blk cellCount(p);
+        };
+        // A page in use cannot be freed. The tree changed, so the cursors
+        // find their place again by key on their next move.
+        var open = self.open_cursors;
+        while (open) |c| : (open = c.next_open) c.releaseLeaf();
+        // An error here leaves a page that is neither in the tree nor free.
+        errdefer self.broken = true;
+        try self.reclaim(&path, cells_left == 0);
         return true;
+    }
+
+    fn isNearlyEmpty(p: []const u8) bool {
+        return usedSpace(p) < nodeCapacity(p) / merge_fraction;
+    }
+
+    /// Frees or merges the nearly empty leaf at the end of `path`, then the
+    /// branches above it that this leaves nearly empty.
+    ///
+    /// A merge reads the pages it needs before it changes one. If such a
+    /// read fails, the pages stay as they are: the delete itself is done,
+    /// and whoever needs the page next gets the error.
+    fn reclaim(self: *Txn, path: *const Path, leaf_is_empty: bool) !void {
+        var level: usize = self.height - 1;
+        if (leaf_is_empty) {
+            level = try self.freeEmptyLeaf(path) orelse return self.dropEmptyRoots();
+        }
+        while (level > 0) : (level -= 1) {
+            if (!try self.mergeNode(path, level)) break;
+        }
+        try self.dropEmptyRoots();
+    }
+
+    /// Takes the empty leaf at the end of `path` out of the tree. A branch
+    /// can have a single child (see the append-friendly split), so branches
+    /// that led only to this leaf go with it. Returns the level of the
+    /// branch that lost a child; null, with nothing changed, if the whole
+    /// tree leads only to this leaf.
+    fn freeEmptyLeaf(self: *Txn, path: *const Path) !?usize {
+        const leaf_level: usize = self.height - 1;
+        var level = leaf_level;
+        while (level > 0) {
+            level -= 1;
+            var page = self.pager().get(path.pages[level]) catch return null;
+            defer page.release();
+            const p = page.payload();
+            if (cellCount(p) == 0) continue;
+            removeChild(p, path.indexes[level]);
+            page.markDirty();
+            break;
+        } else return null;
+        for (path.pages[level + 1 .. leaf_level + 1]) |number| try self.pager().free(number);
+        return level;
+    }
+
+    /// Merges the node of `path` at `level` with a neighbour if it is nearly
+    /// empty and they fit on one page. True if the parent is nearly empty
+    /// afterwards.
+    fn mergeNode(self: *Txn, path: *const Path, level: usize) !bool {
+        const is_leaf = level + 1 == self.height;
+        var parent = self.pager().get(path.pages[level - 1]) catch return false;
+        defer parent.release();
+        const pp = parent.payload();
+        const index = path.indexes[level - 1];
+        const separators = cellCount(pp);
+        // An only child has no neighbour here, but its parent may have one.
+        if (separators == 0) return true;
+        {
+            var node = self.pager().get(path.pages[level]) catch return false;
+            defer node.release();
+            if (!isNearlyEmpty(node.payload())) return false;
+        }
+
+        // The left neighbour first: a merge then empties this page, which is
+        // more often the newer one.
+        if (index > 0 and try self.mergeChildren(&parent, index - 1, is_leaf)) return isNearlyEmpty(pp);
+        if (index < separators and try self.mergeChildren(&parent, index, is_leaf)) return isNearlyEmpty(pp);
+        return false;
+    }
+
+    /// Puts everything from children `index` and `index + 1` of `parent` on
+    /// one page and frees the other, if it all fits. False if not. The page
+    /// nearer to the start of the file stays: a checkpoint can cut off only
+    /// free pages at the end.
+    fn mergeChildren(self: *Txn, parent: *Page, index: usize, is_leaf: bool) !bool {
+        const pp = parent.payload();
+        const left_number = branchChild(pp, index);
+        const right_number = branchChild(pp, index + 1);
+        {
+            var left = self.pager().get(left_number) catch return false;
+            defer left.release();
+            var right = self.pager().get(right_number) catch return false;
+            defer right.release();
+            const wanted = if (is_leaf) leaf_page_type else branch_page_type;
+            if (left.pageType() != wanted or right.pageType() != wanted) return false;
+            const l = left.payload();
+            const r = right.payload();
+            const separator = branchKey(pp, index);
+            var need = usedSpace(r);
+            // The separator comes down as the key of right's leftmost child.
+            if (!is_leaf) need += branch_cell_header + separator.len + slot_size;
+            if (!makeRoom(l, need, self.scratch, is_leaf)) return false;
+            if (is_leaf) {
+                for (0..cellCount(r)) |i| leafInsert(l, cellCount(l), leafKey(r, i), leafValue(r, i));
+            } else {
+                branchInsert(l, cellCount(l), separator, rd32(r, child_offset));
+                for (0..cellCount(r)) |i| branchInsert(l, cellCount(l), branchKey(r, i), branchCellChild(r, i));
+            }
+            left.markDirty();
+            if (right_number < left_number) {
+                @memcpy(r, l);
+                right.markDirty();
+            }
+        }
+        removeChild(pp, index + 1);
+        setBranchChild(pp, index, @min(left_number, right_number));
+        parent.markDirty();
+        try self.pager().free(@max(left_number, right_number));
+        return true;
+    }
+
+    /// While the root is a branch with a single child, makes the child the
+    /// root.
+    fn dropEmptyRoots(self: *Txn) !void {
+        while (self.height > 1) {
+            const child = blk: {
+                var root = self.pager().get(self.root) catch return;
+                defer root.release();
+                if (cellCount(root.payload()) != 0) return;
+                break :blk branchChild(root.payload(), 0);
+            };
+            const old = self.root;
+            self.root = child;
+            self.height -= 1;
+            try self.pager().free(old);
+        }
+    }
+
+    /// Checks every page of the database as this transaction sees it: the
+    /// tree, the freelist and that nothing else is in the file. Fails with
+    /// the specific problem (see `zid_check.Problem`).
+    pub fn checkStructure(self: *Txn, allocator: std.mem.Allocator) zid_check.Error!zid_check.Stats {
+        self.release();
+        return zid_check.check(allocator, self.pager(), .{ .snapshot = self.snapshot, .root = self.root, .height = self.height, .entries = self.count });
+    }
+
+    /// `checkStructure` with the errors of the storage interface. Returns
+    /// the number of entries.
+    pub fn checkIntegrity(self: *Txn, allocator: std.mem.Allocator) api.Error!u64 {
+        if (self.broken) return error.StorageFailure;
+        const stats = self.checkStructure(allocator) catch |err| {
+            return if (zid_check.isProblem(err)) error.Corrupt else mapError(err);
+        };
+        return stats.entries;
     }
 
     pub fn cursor(self: *Txn) api.Error!*Cursor {
         const c = try self.store.allocator.create(Cursor);
-        c.* = .{ .txn = self };
+        c.* = .{ .txn = self, .next_open = self.open_cursors };
+        self.open_cursors = c;
         self.cursors += 1;
         return c;
     }
@@ -669,6 +897,11 @@ pub const Txn = struct {
         }
         const store = self.store;
         const frames_before = store.pager.walFrames();
+        if (self.broken) {
+            store.pager.rollback() catch {};
+            self.finish();
+            return error.StorageFailure;
+        }
         self.commitInner() catch |err| {
             // If the log sync failed, the commit frame is already in the log
             // and the pager keeps the transaction (see Pager.commit): follow
@@ -705,6 +938,7 @@ pub const Txn = struct {
 
     fn finish(self: *Txn) void {
         const store = self.store;
+        if (self.snapshot) |snapshot| store.pager.endSnapshot(snapshot);
         if (self.write) store.writer = false else store.readers -= 1;
         store.allocator.free(self.scratch);
         store.allocator.destroy(self);
@@ -713,6 +947,7 @@ pub const Txn = struct {
 
 pub const Cursor = struct {
     txn: *Txn,
+    next_open: ?*Cursor,
     path: Path = .{},
     leaf: ?Page = null,
     index: usize = 0,
@@ -723,9 +958,13 @@ pub const Cursor = struct {
 
     const Edge = enum { first, last };
 
-    fn setLeaf(self: *Cursor, number: PageNumber) !void {
+    fn releaseLeaf(self: *Cursor) void {
         if (self.leaf) |*page| page.release();
         self.leaf = null;
+    }
+
+    fn setLeaf(self: *Cursor, number: PageNumber) !void {
+        self.releaseLeaf();
         self.state = .done;
         self.leaf = try self.txn.getLeaf(number);
     }
@@ -893,8 +1132,11 @@ pub const Cursor = struct {
     }
 
     pub fn close(self: *Cursor) void {
-        if (self.leaf) |*page| page.release();
+        self.releaseLeaf();
         const txn = self.txn;
+        var link = &txn.open_cursors;
+        while (link.* != self) link = &link.*.?.next_open;
+        link.* = self.next_open;
         txn.cursors -= 1;
         txn.store.allocator.destroy(self);
     }
@@ -999,7 +1241,7 @@ const FailingSyncFile = struct {
     inner: vfs.File,
     fail_sync: bool = false,
 
-    const vtable: vfs.File.VTable = .{ .readAt = readAt, .writeAt = writeAt, .sync = sync, .length = length, .setLength = setLength };
+    const vtable: vfs.File.VTable = .{ .readAt = readAt, .writeAt = writeAt, .sync = sync, .length = length, .setLength = setLength, .random = random };
 
     fn file(self: *FailingSyncFile) vfs.File {
         return .{ .ptr = self, .vtable = &vtable };
@@ -1022,6 +1264,9 @@ const FailingSyncFile = struct {
     }
     fn setLength(ptr: *anyopaque, new_length: u64) vfs.Error!void {
         return from(ptr).inner.setLength(new_length);
+    }
+    fn random(ptr: *anyopaque, buffer: []u8) void {
+        from(ptr).inner.random(buffer);
     }
 };
 
@@ -1056,6 +1301,80 @@ test "a commit whose sync fails leaves earlier keys readable" {
         try std.testing.expect(try txn.get(try std.fmt.bufPrint(&key, "k{d:0>2}", .{i})) != null);
         try std.testing.expect(try txn.get(try std.fmt.bufPrint(&key, "a{d:0>2}", .{i})) != null);
     }
+}
+
+test "a put that fails half-way cannot be committed" {
+    // Large values: most splits are of leaves only.
+    try failedPutTest(8, 40);
+    // Long keys: few fit in a branch, so splits go on above the leaf.
+    try failedPutTest(100, 8);
+}
+
+/// Lets a log write fail in the middle of random puts, once per fault point,
+/// and checks that a put that had begun to change the tree spoils its
+/// transaction, and nothing else.
+fn failedPutTest(comptime key_len: usize, comptime value_len: usize) !void {
+    const committed_keys = 300;
+    const fault_points = 40;
+    const max_puts = 2000;
+    const value: [value_len]u8 = @splat('v');
+    const makeKey = struct {
+        /// Scattered keys, so puts land in full leaves all over the tree.
+        fn f(buffer: *[key_len]u8, i: usize) []const u8 {
+            buffer.* = @splat('k');
+            std.mem.writeInt(u64, buffer[0..@sizeOf(u64)], std.hash.int(@as(u64, i)), .big);
+            return buffer;
+        }
+    }.f;
+    var key: [key_len]u8 = undefined;
+    var refused: usize = 0;
+    for (0..fault_points) |fault_point| {
+        var main = vfs.MemFile.init(std.testing.allocator);
+        defer main.deinit();
+        var log = vfs.MemFile.init(std.testing.allocator);
+        defer log.deinit();
+        const store = try Store.openFiles(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+            .path = "",
+            .engine = .zid,
+            .page_size = format.min_page_size,
+            .cache_pages = 8,
+            .autocheckpoint_frames = 0,
+        }, main.file(), log.file());
+        defer store.close();
+        // A different number of keys moves the failing write to another step.
+        const before = committed_keys + fault_point;
+        var txn = try store.begin(.write);
+        for (0..before) |i| try txn.put(makeKey(&key, i), &value);
+        try txn.commit();
+
+        txn = try store.begin(.write);
+        log.faults.fail_writes_after = log.stats.writes;
+        const failed_at = for (before..before + max_puts) |i| {
+            txn.put(makeKey(&key, i), &value) catch break i;
+        } else return error.TestUnexpectedResult;
+        log.faults = .{};
+        const broken = txn.broken;
+        if (broken) {
+            refused += 1;
+            // Nothing of the half-changed tree can be read or kept.
+            try std.testing.expectError(error.StorageFailure, txn.get(makeKey(&key, 0)));
+            try std.testing.expectError(error.StorageFailure, txn.put(makeKey(&key, failed_at), &value));
+            try std.testing.expectError(error.StorageFailure, txn.delete(makeKey(&key, 0)));
+            try std.testing.expectError(error.StorageFailure, txn.checkIntegrity(std.testing.allocator));
+            try std.testing.expectError(error.StorageFailure, txn.commit());
+        } else {
+            // It failed before it changed anything: the rest is still good.
+            try txn.commit();
+        }
+        txn = try store.begin(.read);
+        defer txn.abort();
+        const kept = if (broken) before else failed_at;
+        try std.testing.expectEqual(@as(u64, kept), (try txn.checkStructure(std.testing.allocator)).entries);
+        for (0..kept) |i| try std.testing.expect(try txn.get(makeKey(&key, i)) != null);
+    }
+    try std.testing.expect(refused > 0);
 }
 
 test "reopen refuses a meta page with an unknown version" {
@@ -1134,6 +1453,7 @@ test "a torn log tail after a crash keeps every earlier commit" {
         try std.testing.expectEqualStrings("1", (try txn.get("first")).?);
         // The second transaction's commit frame was torn: it is gone as a whole.
         try std.testing.expectEqual(null, try txn.get("second"));
+        try std.testing.expectEqual(@as(u64, 1), (try txn.checkStructure(std.testing.allocator)).entries);
         txn.abort();
         txn = try store.begin(.write);
         try txn.put("third", "3");
@@ -1146,6 +1466,7 @@ test "a torn log tail after a crash keeps every earlier commit" {
     try std.testing.expectEqualStrings("1", (try txn.get("first")).?);
     try std.testing.expectEqual(null, try txn.get("second"));
     try std.testing.expectEqualStrings("3", (try txn.get("third")).?);
+    try std.testing.expectEqual(@as(u64, 2), (try txn.checkStructure(std.testing.allocator)).entries);
 }
 
 test "branch split handles mixed long and short keys without overflowing the page" {
@@ -1250,6 +1571,320 @@ test "reopen ignores an invalid page size meant for a new database" {
         .page_size = invalid_page_size,
     });
     reopened.close();
+}
+
+/// Walks the whole tree and checks what a merge could break: keys in order
+/// and between the separators above them, leaves at one depth, no empty
+/// leaf, and every page of the file either in the tree or free.
+const TreeCheck = struct {
+    txn: *Txn,
+    pages: u64 = 0,
+    entries: u64 = 0,
+
+    fn run(txn: *Txn) !void {
+        var check: TreeCheck = .{ .txn = txn };
+        try check.node(txn.root, 0, null, null);
+        try std.testing.expectEqual(txn.count, check.entries);
+        // The header page and the meta page are neither.
+        const p = txn.pager();
+        try std.testing.expectEqual(p.pageCount() - meta_page - 1, check.pages + p.freePageCount());
+    }
+
+    fn node(self: *TreeCheck, number: PageNumber, level: usize, low: ?[]const u8, high: ?[]const u8) !void {
+        self.pages += 1;
+        const is_leaf = level + 1 == self.txn.height;
+        // A copy, so a deep tree does not pin more pages than the cache has.
+        const p = blk: {
+            var page = try self.txn.pager().get(number);
+            defer page.release();
+            try std.testing.expectEqual(if (is_leaf) leaf_page_type else branch_page_type, page.pageType());
+            break :blk try std.testing.allocator.dupe(u8, page.payload());
+        };
+        defer std.testing.allocator.free(p);
+        const n = cellCount(p);
+        var used: usize = n * slot_size;
+        for (0..n) |i| {
+            const key = if (is_leaf) leafKey(p, i) else branchKey(p, i);
+            used += if (is_leaf) leafCellLen(p, i) else branch_cell_header + key.len;
+            const previous = if (i == 0) low else if (is_leaf) leafKey(p, i - 1) else branchKey(p, i - 1);
+            // Only the first key of a node may equal the separator to its left.
+            if (previous) |bound| try std.testing.expect(order(bound, key) == .lt or (i == 0 and order(bound, key) == .eq));
+            if (high) |bound| try std.testing.expectEqual(.lt, order(key, bound));
+        }
+        try std.testing.expectEqual(used, usedSpace(p));
+        if (is_leaf) {
+            self.entries += n;
+            try std.testing.expect(n > 0 or level == 0);
+            return;
+        }
+        for (0..n + 1) |i| {
+            try self.node(branchChild(p, i), level + 1, if (i == 0) low else branchKey(p, i - 1), if (i == n) high else branchKey(p, i));
+        }
+    }
+};
+
+fn openSmall(db: *const TestDb, cache_pages: u32) !*Store {
+    return Store.open(.{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .path = db.dbPath(),
+        .engine = .zid,
+        .durability = .off,
+        .page_size = format.min_page_size,
+        .cache_pages = cache_pages,
+        .mmap_reads = false,
+    });
+}
+
+const max_model_key = 100;
+/// In the merge model: a key that is not in the store.
+const no_value = std.math.maxInt(usize);
+
+/// Key `i` of the merge model. Keys of very different lengths make branches
+/// whose merge depends on the sizes, not on the number of cells.
+fn modelKey(i: usize, buffer: *[max_model_key]u8) []const u8 {
+    const long_one_in = 3;
+    const len: usize = if (i % long_one_in == 0) max_model_key else 8;
+    @memset(buffer, 'k');
+    _ = std.fmt.bufPrint(buffer, "{d:0>6}", .{i}) catch unreachable;
+    return buffer[0..len];
+}
+
+/// Random puts and deletes, first mostly puts, then mostly deletes, with
+/// the whole tree checked again and again, and cursors open part of the time.
+fn mergeModel(seed: u64, cache_pages: u32) !void {
+    const key_space = 900;
+    const operations = 6000;
+    const check_every = 97;
+    const commit_every = 701;
+
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try openSmall(&db, cache_pages);
+    defer store.close();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    // Length of the value each key holds.
+    var model: [key_space]usize = @splat(no_value);
+    const value: [40]u8 = @splat('v');
+    var key_buf: [max_model_key]u8 = undefined;
+
+    var txn = try store.begin(.write);
+    errdefer txn.abort();
+    for (0..operations) |step| {
+        const put_percent: u8 = if (step < operations / 2) 75 else 15;
+        const i = random.uintLessThan(usize, key_space);
+        const key = modelKey(i, &key_buf);
+        if (random.uintLessThan(u8, 100) < put_percent) {
+            const len = random.uintAtMost(usize, value.len);
+            try txn.put(key, value[0..len]);
+            model[i] = len;
+        } else {
+            // Two cursors stand on the key as it goes.
+            const cursor_a = try txn.cursor();
+            defer cursor_a.close();
+            const cursor_b = try txn.cursor();
+            defer cursor_b.close();
+            const at = nearestKey(&model, i, .right);
+            for ([_]*Cursor{ cursor_a, cursor_b }) |c| try expectModelKey(at, try c.seek(key));
+            try std.testing.expectEqual(model[i] != no_value, try txn.delete(key));
+            model[i] = no_value;
+            if (at) |j| {
+                try expectModelKey(if (j + 1 < key_space) nearestKey(&model, j + 1, .right) else null, try cursor_a.next());
+                try expectModelKey(if (j > 0) nearestKey(&model, j - 1, .left) else null, try cursor_b.prev());
+            }
+        }
+        if (step % check_every == 0) try TreeCheck.run(txn);
+        if (step % commit_every == 0) {
+            try txn.commit();
+            txn = try store.begin(.write);
+        }
+    }
+    try TreeCheck.run(txn);
+    for (model, 0..) |len, i| {
+        const found = try txn.get(modelKey(i, &key_buf));
+        try std.testing.expectEqual(if (len == no_value) null else len, if (found) |v| v.len else null);
+    }
+    // Then everything goes, in key order.
+    for (0..key_space) |i| _ = try txn.delete(modelKey(i, &key_buf));
+    try TreeCheck.run(txn);
+    try std.testing.expectEqual(@as(u32, 1), txn.height);
+    try txn.commit();
+    try store.pager.checkpoint();
+    try expectWritable(store);
+}
+
+/// The model key at `i`, or the nearest one on one side of it.
+fn nearestKey(model: []const usize, i: usize, side: enum { left, right }) ?usize {
+    if (side == .right) return for (model[i..], i..) |len, j| {
+        if (len != no_value) break j;
+    } else null;
+    return std.mem.findLastNone(usize, model[0 .. i + 1], &.{no_value});
+}
+
+fn expectModelKey(expected: ?usize, entry: ?api.Entry) !void {
+    var key_buf: [max_model_key]u8 = undefined;
+    const i = expected orelse return std.testing.expectEqual(null, entry);
+    try std.testing.expectEqualStrings(modelKey(i, &key_buf), (entry orelse return error.TestUnexpectedResult).key);
+}
+
+test "random puts and deletes keep every page in the tree or on the freelist" {
+    for (0..4) |seed| {
+        try mergeModel(seed, 64);
+        // The smallest cache: no step may need many pages at once.
+        try mergeModel(seed, 8);
+    }
+}
+
+test "deletes give space back to the file system" {
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try openSmall(&db, 64);
+    defer store.close();
+    const key_count = 5000;
+    const keep_one_in = 50;
+    var key_buf: [max_model_key]u8 = undefined;
+    var txn = try store.begin(.write);
+    for (0..key_count) |i| try txn.put(modelKey(i, &key_buf), "some value");
+    try txn.commit();
+    try store.pager.checkpoint();
+    const full = try store.pager.file.length();
+
+    txn = try store.begin(.write);
+    for (0..key_count) |i| {
+        if (i % keep_one_in != 0) try std.testing.expect(try txn.delete(modelKey(i, &key_buf)));
+    }
+    try TreeCheck.run(txn);
+    try txn.commit();
+    // What is left fits on few pages, even where the file cannot shrink
+    // because one of them is at its end.
+    const used_pages = store.pager.pageCount() - store.pager.freePageCount();
+    try std.testing.expect(used_pages * keep_one_in < store.pager.pageCount() * 6);
+
+    txn = try store.begin(.write);
+    // Backwards: the page that stays to the end is then one of the first.
+    var i: usize = key_count;
+    while (i > 0) {
+        i -= keep_one_in;
+        try std.testing.expect(try txn.delete(modelKey(i, &key_buf)));
+    }
+    try TreeCheck.run(txn);
+    try txn.commit();
+    try store.pager.checkpoint();
+    const empty = try store.pager.file.length();
+    try std.testing.expect(empty * keep_one_in < full);
+    try expectWritable(store);
+}
+
+test "a merge keeps the page nearer to the start of the file" {
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try openSmall(&db, 64);
+    defer store.close();
+    const key_count = 5000;
+    const keep_one_in = 50;
+    var key_buf: [max_model_key]u8 = undefined;
+    // Random order, so that neighbours in the tree are anywhere in the file.
+    var order_of_puts: [key_count]usize = undefined;
+    for (&order_of_puts, 0..) |*i, n| i.* = n;
+    var prng = std.Random.DefaultPrng.init(1);
+    prng.random().shuffle(usize, &order_of_puts);
+    var txn = try store.begin(.write);
+    for (order_of_puts) |i| try txn.put(modelKey(i, &key_buf), "some value");
+    try txn.commit();
+    try store.pager.checkpoint();
+    const full = try store.pager.file.length();
+    txn = try store.begin(.write);
+    for (0..key_count) |i| {
+        if (i % keep_one_in != 0) _ = try txn.delete(modelKey(i, &key_buf));
+    }
+    try TreeCheck.run(txn);
+    try txn.commit();
+    try store.pager.checkpoint();
+    try std.testing.expect(try store.pager.file.length() < full / 2);
+}
+
+/// Appends keys until the last branch on the lowest branch level has a
+/// single child. An append-friendly split makes such a branch.
+fn appendUntilOnlyChild(txn: *Txn, first_key: usize) !usize {
+    var key_buf: [max_model_key]u8 = undefined;
+    var i = first_key;
+    while (true) : (i += 1) {
+        const key = modelKey(i, &key_buf);
+        try txn.put(key, "some value");
+        if (txn.height < 3) continue;
+        var path: Path = .{};
+        _ = try txn.descend(key, &path);
+        var branch = try txn.pager().get(path.pages[txn.height - 2]);
+        defer branch.release();
+        if (cellCount(branch.payload()) == 0) return i;
+    }
+}
+
+test "an empty leaf that is an only child goes together with its branch" {
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try openSmall(&db, 64);
+    defer store.close();
+    var key_buf: [max_model_key]u8 = undefined;
+    const txn = try store.begin(.write);
+    defer txn.abort();
+    const last = try appendUntilOnlyChild(txn, 0);
+    try TreeCheck.run(txn);
+    // Empty the last leaf: its branch has no other child to keep.
+    var i = last;
+    const free_before = txn.pager().freePageCount();
+    while (txn.pager().freePageCount() == free_before) : (i -= 1) {
+        try std.testing.expect(try txn.delete(modelKey(i, &key_buf)));
+        try TreeCheck.run(txn);
+    }
+    while (true) : (i -= 1) {
+        try std.testing.expect(try txn.delete(modelKey(i, &key_buf)));
+        try TreeCheck.run(txn);
+        if (i == 0) break;
+    }
+    try std.testing.expectEqual(@as(u32, 1), txn.height);
+}
+
+test "a neighbour that cannot be read does not fail the delete" {
+    var db = TestDb.init();
+    defer db.deinit();
+    const store = try openSmall(&db, 32);
+    defer store.close();
+    var key_buf: [16]u8 = undefined;
+    const value: [100]u8 = @splat('v');
+    const key_count = 12;
+    var txn = try store.begin(.write);
+    for (0..key_count) |i| try txn.put(try std.fmt.bufPrint(&key_buf, "key-{d:0>4}", .{i}), &value);
+    try txn.commit();
+    try store.pager.checkpoint();
+    const damaged = blk: {
+        var root = try store.pager.get(store.root);
+        defer root.release();
+        break :blk branchChild(root.payload(), 1);
+    };
+    const offset = @as(u64, damaged) * format.min_page_size + format.PageHeader.size;
+    try store.pager.file.writeAt("damage", offset);
+    // Only the copy on disk is damaged, so the cached one has to go.
+    const cached = store.pager.cache.lookup(damaged);
+    if (cached) |frame| store.pager.cache.discard(frame);
+
+    txn = try store.begin(.write);
+    const first_leaf_keys = blk: {
+        var root = try store.pager.get(store.root);
+        defer root.release();
+        var first = try store.pager.get(branchChild(root.payload(), 0));
+        defer first.release();
+        break :blk cellCount(first.payload());
+    };
+    for (1..first_leaf_keys) |i| {
+        try std.testing.expect(try txn.delete(try std.fmt.bufPrint(&key_buf, "key-{d:0>4}", .{i})));
+    }
+    try txn.commit();
+    txn = try store.begin(.read);
+    defer txn.abort();
+    try std.testing.expectEqualStrings(&value, (try txn.get("key-0000")).?);
+    try std.testing.expectError(error.Corrupt, txn.get(try std.fmt.bufPrint(&key_buf, "key-{d:0>4}", .{first_leaf_keys})));
 }
 
 test "cursor remains safe after a leaf read error" {

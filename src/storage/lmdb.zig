@@ -10,6 +10,15 @@ const MdbTxn = opaque {};
 const MdbCursor = opaque {};
 const Dbi = c_uint;
 const Val = extern struct { size: usize, data: ?[*]u8 };
+/// MDB_stat of lmdb.h.
+const Stat = extern struct {
+    page_size: c_uint = 0,
+    depth: c_uint = 0,
+    branch_pages: usize = 0,
+    leaf_pages: usize = 0,
+    overflow_pages: usize = 0,
+    entries: usize = 0,
+};
 
 extern "c" fn mdb_env_create(env: *?*Env) c_int;
 extern "c" fn mdb_env_set_mapsize(env: *Env, size: usize) c_int;
@@ -19,6 +28,7 @@ extern "c" fn mdb_txn_begin(env: *Env, parent: ?*MdbTxn, flags: c_uint, txn: *?*
 extern "c" fn mdb_txn_commit(txn: *MdbTxn) c_int;
 extern "c" fn mdb_txn_abort(txn: *MdbTxn) void;
 extern "c" fn mdb_dbi_open(txn: *MdbTxn, name: ?[*:0]const u8, flags: c_uint, dbi: *Dbi) c_int;
+extern "c" fn mdb_stat(txn: *MdbTxn, dbi: Dbi, stat: *Stat) c_int;
 extern "c" fn mdb_put(txn: *MdbTxn, dbi: Dbi, key: *Val, data: *Val, flags: c_uint) c_int;
 extern "c" fn mdb_get(txn: *MdbTxn, dbi: Dbi, key: *Val, data: *Val) c_int;
 extern "c" fn mdb_del(txn: *MdbTxn, dbi: Dbi, key: *Val, data: ?*Val) c_int;
@@ -38,9 +48,11 @@ const mdb_success: c_int = 0;
 const mdb_notfound: c_int = -30798;
 const mdb_map_full: c_int = -30792;
 const mdb_bad_valsize: c_int = -30781;
-const errno_enoent: c_int = 2;
-const errno_eagain: c_int = 35;
-const errno_eagain_linux: c_int = 11;
+// LMDB passes system errors through as positive errno values, and their
+// numbers differ per system (35 is EAGAIN on macOS and EDEADLK on Linux).
+const errno_enoent = errno(.NOENT);
+const errno_eagain = errno(.AGAIN);
+const errno_edeadlk = errno(.DEADLK);
 const file_mode: c_uint = 0o644;
 
 const op_first: c_int = 0;
@@ -49,13 +61,18 @@ const op_next: c_int = 8;
 const op_prev: c_int = 12;
 const op_set_range: c_int = 17;
 
+fn errno(code: std.posix.E) c_int {
+    return @backingInt(code);
+}
+
 fn check(rc: c_int) api.Error!void {
     return switch (rc) {
         mdb_success => {},
         mdb_map_full => error.MapFull,
         mdb_bad_valsize => error.ValueTooLarge,
         errno_enoent => error.FileNotFound,
-        errno_eagain, errno_eagain_linux => error.DatabaseLocked,
+        errno_eagain => error.DatabaseLocked,
+        errno_edeadlk => error.Deadlock,
         else => error.StorageFailure,
     };
 }
@@ -73,7 +90,8 @@ pub const Store = struct {
     allocator: std.mem.Allocator,
     env: *Env,
     dbi: Dbi,
-    active: bool = false,
+    writer: bool = false,
+    readers: u32 = 0,
 
     pub fn open(config: api.Config) api.Error!*Store {
         if (!config.create) {
@@ -107,20 +125,21 @@ pub const Store = struct {
     }
 
     pub fn close(self: *Store) void {
-        std.debug.assert(!self.active);
+        std.debug.assert(!self.writer and self.readers == 0);
         mdb_env_close(self.env);
         self.allocator.destroy(self);
     }
 
     pub fn begin(self: *Store, mode: api.Mode) api.Error!*Txn {
-        if (self.active) return error.TransactionActive;
+        // LMDB would block this thread for ever on its writer lock.
+        if (mode == .write and self.writer) return error.TransactionActive;
         var txn_opt: ?*MdbTxn = null;
         try check(mdb_txn_begin(self.env, null, if (mode == .read) mdb_rdonly else 0, &txn_opt));
         const raw = txn_opt orelse return error.StorageFailure;
         errdefer mdb_txn_abort(raw);
         const txn = try self.allocator.create(Txn);
         txn.* = .{ .store = self, .txn = raw, .write = mode == .write };
-        self.active = true;
+        if (mode == .write) self.writer = true else self.readers += 1;
         return txn;
     }
 };
@@ -156,6 +175,15 @@ pub const Txn = struct {
         return true;
     }
 
+    /// LMDB has no public check of its tree, so this returns only the
+    /// number of entries it keeps; `api.Txn.checkIntegrity` compares it with
+    /// what cursors find.
+    pub fn checkIntegrity(self: *Txn, _: std.mem.Allocator) api.Error!u64 {
+        var stat: Stat = .{};
+        try check(mdb_stat(self.txn, self.store.dbi, &stat));
+        return stat.entries;
+    }
+
     pub fn cursor(self: *Txn) api.Error!*Cursor {
         var c: ?*MdbCursor = null;
         try check(mdb_cursor_open(self.txn, self.store.dbi, &c));
@@ -183,7 +211,7 @@ pub const Txn = struct {
 
     fn finish(self: *Txn) void {
         const store = self.store;
-        store.active = false;
+        if (self.write) store.writer = false else store.readers -= 1;
         store.allocator.destroy(self);
     }
 };
@@ -223,6 +251,13 @@ pub const Cursor = struct {
         self.txn.store.allocator.destroy(self);
     }
 };
+
+test "system errors follow the running system's errno values" {
+    try std.testing.expectError(error.FileNotFound, check(errno(.NOENT)));
+    try std.testing.expectError(error.DatabaseLocked, check(errno(.AGAIN)));
+    try std.testing.expectError(error.Deadlock, check(errno(.DEADLK)));
+    try std.testing.expectError(error.StorageFailure, check(errno(.IO)));
+}
 
 test "Store.begin aborts the LMDB transaction if Txn allocation fails" {
     var tmp = std.testing.tmpDir(.{});

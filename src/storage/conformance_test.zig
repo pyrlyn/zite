@@ -22,6 +22,7 @@ const Fixture = struct {
     path_len: usize = 0,
     engine: api.EngineKind,
     mmap_reads: bool = true,
+    autocheckpoint_frames: u32 = api.default_autocheckpoint_frames,
 
     fn init(engine: api.EngineKind) Fixture {
         var f: Fixture = .{ .tmp = testing.tmpDir(.{}), .engine = engine };
@@ -42,6 +43,7 @@ const Fixture = struct {
             .map_size = test_map_size,
             .cache_pages = small_cache_pages,
             .mmap_reads = self.mmap_reads,
+            .autocheckpoint_frames = self.autocheckpoint_frames,
         });
     }
 };
@@ -217,6 +219,7 @@ fn modelCheck(engine: api.EngineKind, mmap_reads: bool) !void {
         var count: usize = 0;
         while (try range.next()) |entry| : (count += 1) try testing.expectEqualSlices(u8, &live.items[100 + count], entry.key);
         try testing.expectEqual(100, count);
+        try testing.expectEqual(@as(u64, live.items.len), try txn.checkIntegrity(testing.allocator));
     }
 }
 
@@ -473,4 +476,124 @@ test "ranges are half-open and handle every bound shape" {
             }
         }
     }.run);
+}
+
+test "readers keep their snapshot while a writer changes, commits and aborts" {
+    for (engines) |engine| {
+        try withStore(engine, struct {
+            fn run(store: api.Store) !void {
+                try putAll(store, &.{ "a", "b", "c" });
+                const before = try store.begin(.read);
+                const place = try before.cursor();
+                try expectKey("a", try place.first());
+
+                const writer = try store.begin(.write);
+                try testing.expectError(error.TransactionActive, store.begin(.write));
+                try writer.put("a", "changed");
+                try writer.put("bb", "new");
+                try testing.expect(try writer.delete("c"));
+
+                // A reader that starts now sees the last commit, not the open transaction.
+                const during = try store.begin(.read);
+                try testing.expectEqual(null, try during.get("bb"));
+                try writer.commit();
+                const after = try store.begin(.read);
+
+                try expectKey("b", try place.next());
+                try expectKey("c", try place.next());
+                try expectKey(null, try place.next());
+                place.close();
+                for ([_]api.Txn{ before, during }) |old| {
+                    try testing.expectEqualStrings("a", (try old.get("a")).?);
+                    try testing.expectEqual(null, try old.get("bb"));
+                    try testing.expectEqualStrings("c", (try old.get("c")).?);
+                }
+                try testing.expectEqualStrings("changed", (try after.get("a")).?);
+                try testing.expectEqualStrings("new", (try after.get("bb")).?);
+                try testing.expectEqual(null, try after.get("c"));
+
+                const undone = try store.begin(.write);
+                try undone.put("a", "undone");
+                undone.abort();
+                try testing.expectEqualStrings("changed", (try after.get("a")).?);
+                before.abort();
+                try during.commit();
+                after.abort();
+            }
+        }.run);
+    }
+}
+
+const snapshot_keys: u64 = 400;
+const snapshot_rounds: u64 = 60;
+const snapshot_readers = 5;
+
+/// The value of every key in round `round` starts with the round, so a page of another commit shows.
+fn roundValue(round: u64, i: u64, out: []u8) []const u8 {
+    std.mem.writeInt(u64, out[0..word], round, .little);
+    return out[0 .. word + (round * 7 + i) % (out.len - word)];
+}
+
+fn expectRound(txn: api.Txn, round: u64) !void {
+    var key_buf: [key_len]u8 = undefined;
+    var value_buf: [max_round_value]u8 = @splat(0xa5);
+    for (0..snapshot_keys) |i| {
+        const got = try txn.get(makeKey(i, &key_buf));
+        // Each round leaves out another eleventh of the keys.
+        if ((i + round) % 11 == 0) {
+            try testing.expectEqual(null, got);
+        } else {
+            try testing.expectEqualSlices(u8, roundValue(round, i, &value_buf), got.?);
+        }
+    }
+    const c = try txn.cursor();
+    defer c.close();
+    var n: u64 = 0;
+    while (try c.next()) |entry| : (n += 1) try testing.expectEqual(round, std.mem.readInt(u64, entry.value[0..word], .little));
+    var expected: u64 = 0;
+    for (0..snapshot_keys) |i| expected += @intFromBool((i + round) % 11 != 0);
+    try testing.expectEqual(expected, n);
+    try testing.expectEqual(expected, try txn.checkIntegrity(testing.allocator));
+}
+
+const max_round_value = 90;
+
+fn snapshotRounds(engine: api.EngineKind, mmap_reads: bool) !void {
+    var f = Fixture.init(engine);
+    f.mmap_reads = mmap_reads;
+    f.autocheckpoint_frames = 50;
+    defer f.deinit();
+    const store = try f.open();
+    defer store.close();
+    var readers: [snapshot_readers]?struct { txn: api.Txn, round: u64 } = @splat(null);
+    var key_buf: [key_len]u8 = undefined;
+    var value_buf: [max_round_value]u8 = @splat(0xa5);
+    for (0..snapshot_rounds) |round| {
+        const writer = try store.begin(.write);
+        for (0..snapshot_keys) |i| {
+            const key = makeKey(i, &key_buf);
+            if ((i + round) % 11 == 0) _ = try writer.delete(key) else try writer.put(key, roundValue(round, i, &value_buf));
+        }
+        // Readers of older rounds read while the writer has changes of its own.
+        if (readers[round % snapshot_readers]) |r| try expectRound(r.txn, r.round);
+        try writer.commit();
+        for (readers) |reader| {
+            if (reader) |r| try expectRound(r.txn, r.round);
+        }
+        // Every twelfth round closes all readers, so checkpoints run between the snapshots too.
+        for (&readers, 0..) |*reader, i| {
+            if (i != round % snapshot_readers and round % 12 != 0) continue;
+            if (reader.*) |r| r.txn.abort();
+            reader.* = null;
+        }
+        if (round % 12 != 0) readers[round % snapshot_readers] = .{ .txn = try store.begin(.read), .round = round };
+    }
+    for (readers) |reader| {
+        if (reader) |r| r.txn.abort();
+    }
+}
+
+test "several readers of different commits stay stable across commits and checkpoints" {
+    for (engines) |engine| try snapshotRounds(engine, true);
+    try snapshotRounds(.zid, false);
 }

@@ -8,20 +8,25 @@
 //!
 //! The cache does no I/O. The pager asks it for a victim frame, writes the
 //! victim back if it is dirty, and then installs the new page in it.
+//!
+//! What a key means is up to the pager: its main cache uses page numbers, its
+//! snapshot cache also needs to tell several versions of a page apart.
 
 const std = @import("std");
 const format = @import("format.zig");
 
-const PageNumber = format.PageNumber;
-
 pub const FrameIndex = u32;
+
+/// Identifies the page in a frame: a page number, or another value the pager
+/// gives one version of a page.
+pub const Key = u64;
 
 /// The pager pins at most a few pages per operation; a cache smaller than
 /// this cannot make progress.
 pub const min_capacity: u32 = 8;
 
 pub const Frame = struct {
-    page_number: PageNumber = format.null_page,
+    key: Key = format.null_page,
     pin_count: u32 = 0,
     in_use: bool = false,
     dirty: bool = false,
@@ -33,7 +38,7 @@ pub const PageCache = struct {
     page_size: u32,
     frames: []Frame,
     buffer: []u8,
-    map: std.AutoHashMapUnmanaged(PageNumber, FrameIndex) = .empty,
+    map: std.AutoHashMapUnmanaged(Key, FrameIndex) = .empty,
     clock_hand: FrameIndex = 0,
     /// Map removals since the last rehash. Removals leave tombstones that
     /// lengthen every probe; without a rehash an eviction-heavy workload
@@ -77,10 +82,10 @@ pub const PageCache = struct {
         return self.buffer[@as(usize, index) * self.page_size ..][0..self.page_size];
     }
 
-    /// Returns the frame holding `page_number`, if cached, and marks it
+    /// Returns the frame holding `key`, if cached, and marks it
     /// referenced.
-    pub fn lookup(self: *PageCache, page_number: PageNumber) ?FrameIndex {
-        const index = self.map.get(page_number) orelse return null;
+    pub fn lookup(self: *PageCache, key: Key) ?FrameIndex {
+        const index = self.map.get(key) orelse return null;
         self.frames[index].referenced = true;
         return index;
     }
@@ -123,39 +128,47 @@ pub const PageCache = struct {
         return error.CacheFull;
     }
 
-    /// Makes `index` hold `page_number`, dropping whatever it held. The
+    /// Makes `index` hold `key`, dropping whatever it held. The
     /// frame starts pinned once, clean and referenced. The caller fills in
     /// the bytes.
-    pub fn install(self: *PageCache, index: FrameIndex, page_number: PageNumber) void {
+    pub fn install(self: *PageCache, index: FrameIndex, key: Key) void {
         const frame = &self.frames[index];
         std.debug.assert(frame.pin_count == 0);
         std.debug.assert(!frame.dirty);
-        if (frame.in_use) self.removeMapping(frame.page_number);
+        if (frame.in_use) self.removeMapping(frame.key);
         frame.* = .{
-            .page_number = page_number,
+            .key = key,
             .pin_count = 1,
             .in_use = true,
             .referenced = true,
         };
         // Capacity was reserved for every frame in init.
-        self.map.putAssumeCapacity(page_number, index);
+        self.map.putAssumeCapacity(key, index);
     }
 
     /// Drops the page in `index`; the frame becomes empty.
     pub fn discard(self: *PageCache, index: FrameIndex) void {
         const frame = &self.frames[index];
         std.debug.assert(frame.pin_count == 0);
-        if (frame.in_use) self.removeMapping(frame.page_number);
+        if (frame.in_use) self.removeMapping(frame.key);
         frame.* = .{};
     }
 
-    fn removeMapping(self: *PageCache, page_number: PageNumber) void {
-        _ = self.map.remove(page_number);
+    /// Drops every page. None may be pinned or dirty.
+    pub fn clear(self: *PageCache) void {
+        for (self.frames, 0..) |frame, i| {
+            std.debug.assert(!frame.dirty);
+            if (frame.in_use) self.discard(@intCast(i));
+        }
+    }
+
+    fn removeMapping(self: *PageCache, key: Key) void {
+        _ = self.map.remove(key);
         self.removals += 1;
         // Rehashing costs O(capacity), so doing it once per capacity
         // removals keeps eviction O(1) amortized.
         if (self.removals >= self.capacity()) {
-            self.map.rehash(@as(std.hash_map.AutoContext(PageNumber), .{}));
+            self.map.rehash(@as(std.hash_map.AutoContext(Key), .{}));
             self.removals = 0;
         }
     }
@@ -176,7 +189,7 @@ test "lookups stay correct across many evictions and rehashes" {
     var cache = try PageCache.init(testing.allocator, test_page_size, min_capacity);
     defer cache.deinit();
     const rounds = min_capacity * 64;
-    var page: PageNumber = 1;
+    var page: Key = 1;
     while (page <= rounds) : (page += 1) {
         const index = try cache.victim();
         cache.install(index, page);
@@ -190,7 +203,7 @@ test "cache fills empty frames before evicting" {
     var cache = try PageCache.init(testing.allocator, test_page_size, min_capacity);
     defer cache.deinit();
 
-    var page: PageNumber = 1;
+    var page: Key = 1;
     while (page <= min_capacity) : (page += 1) {
         const index = try cache.victim();
         try testing.expect(!cache.frames[index].in_use);
@@ -204,7 +217,7 @@ test "cache never evicts pinned frames and reports CacheFull" {
     var cache = try PageCache.init(testing.allocator, test_page_size, min_capacity);
     defer cache.deinit();
 
-    var page: PageNumber = 1;
+    var page: Key = 1;
     while (page <= min_capacity) : (page += 1) {
         cache.install(try cache.victim(), page); // left pinned
     }
@@ -220,7 +233,7 @@ test "clock gives referenced frames a second chance" {
     var cache = try PageCache.init(testing.allocator, test_page_size, min_capacity);
     defer cache.deinit();
 
-    var page: PageNumber = 1;
+    var page: Key = 1;
     while (page <= min_capacity) : (page += 1) {
         const index = try cache.victim();
         cache.install(index, page);
@@ -231,7 +244,7 @@ test "clock gives referenced frames a second chance" {
     for (cache.frames) |*frame| frame.referenced = false;
     _ = cache.lookup(1);
     const victim_index = try cache.victim();
-    try testing.expectEqual(@as(PageNumber, 2), cache.frames[victim_index].page_number);
+    try testing.expectEqual(@as(Key, 2), cache.frames[victim_index].key);
 }
 
 test "install replaces the previous mapping and discard empties a frame" {

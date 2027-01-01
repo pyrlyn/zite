@@ -33,7 +33,6 @@ These will be pinned by the milestone that needs them, not before:
 | SQLite (library and CLI) | Benchmark baseline, compat tests, sqllogictest corpus | M5, M8 |
 | Rust (rustup toolchain) and bindgen | `zite-sys` and `zite` crates | M4 |
 | CMake | Building and testing the C and C++ examples | M4 |
-| kcov or Zig's own coverage support | Line coverage reports in CI | M1–M2 |
 | sqlite-vec | Vector benchmark baseline (when available) | M6 |
 
 ## Zig package dependencies

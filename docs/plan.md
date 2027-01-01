@@ -50,9 +50,9 @@ Split into PRs:
 | --- | --- | --- |
 | `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ☑ merged (#2) |
 | `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ☑ merged (#4) |
-| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints; round 3: interleaved CRC-32C, map-backed cache fills, quieter benchmark phases. Open: ZID scan and random-load gap to LMDB, overflow pages, page merge on delete | ☑ merged (#5); edge-case conformance tests ☑ merged (#6); ZID speed round 3 ◐ in review (#7) |
-| `m1/btree` | `storage-rel` B+tree: insert, delete, seek, range scan, property tests | ☐ |
-| `m1/coverage` | Coverage job in CI | ☐ |
+| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints; round 3: interleaved CRC-32C, map-backed cache fills, quieter benchmark phases. Open: ZID scan and random-load gap to LMDB, overflow pages | ☑ merged (#5); edge-case conformance tests ☑ merged (#6); ZID speed round 3 ◐ in review (#7) |
+| `m1/btree` | `storage-rel` trees over the storage API (docs/storage-rel.md): insert, delete, seek, range scan, structural integrity check, property tests, crash tests with fault injection. Open: overflow pages (question 23), the tree key layout (question 29) | ◐ in review |
+| `m1/coverage` | Coverage job in CI (`zig build coverage`, docs/Build.md), fuzz corpus | ◐ in review |
 
 Format decisions taken in `m1/pager` (open questions 3 and 4, revisable
 until v1.0): no on-disk compatibility promise, the header's format version
@@ -441,8 +441,8 @@ before M3 freezes the storage API.
 | LMDB feature | Zite plan status | Milestone |
 | --- | --- | --- |
 | mmap B+tree | Done: the LMDB Engine (primary) is LMDB's mmap B+tree. The ZID Engine (fallback) reads clean pages from a read-only map of the main file, on top of its page cache (`Config.mmap_reads`). | M1 (#5) |
-| Copy-on-write MVCC | Through the LMDB Engine. The ZID Engine keeps the WAL design: snapshots come from the WAL and main-file pages are updated in place at checkpoint. Snapshot readers running beside a writer are not wired into the storage interface yet. | M1 (#5); readers M1–M2 |
-| One writer, many readers | Planned (decided 2026-12-12). | M1–M2 |
+| Copy-on-write MVCC | Through the LMDB Engine. The ZID Engine keeps the WAL design: snapshots come from the WAL and main-file pages are updated in place at checkpoint. Readers keep their snapshot beside a writer; a checkpoint waits for them. | M1 (#5); readers M1–M2 |
+| One writer, many readers | In one process and with calls that do not overlap. Threads need locks in the pager; several processes wait for open question 1. | M1–M2 |
 | Crash safety without a WAL | Through the LMDB Engine. The ZID Engine gets atomic commits and crash recovery from the WAL plus per-page checksums. | M1 (#4, #5) |
 | Nested transactions | Not in the plan yet. Proposed as savepoints (child dirty-page overlays) that also back SQL `SAVEPOINT`. | M2 |
 | Named databases | Partly: one file holds many tables and indexes through the catalog. A catalog tree of named B+trees is proposed for option B. | M1 (`m1/btree`) – M2 (catalog) |
@@ -476,11 +476,12 @@ Proposal (open question 24):
 
 ### Vacuum and compaction
 
-Today the freelist never shrinks the file and spends one page per free page
-(see the `m1/pager` limitations). Proposal (open question 25):
+The freelist spends one page per free page (see the `m1/pager` limitations).
+Free pages before the last page in use stay in the file. Proposal (open
+question 25):
 
-- Truncate trailing free pages at checkpoint: cheap and automatic; an M1
-  follow-up after `m1/wal`.
+- Truncate trailing free pages at checkpoint: cheap and automatic. Done, with
+  the merge of nearly empty pages on delete.
 - A compact freelist (trunk pages that list many free pages) before files
   get large; M1–M2.
 - `VACUUM` and `VACUUM INTO 'file'`: rewrite live pages into a new, compact
@@ -575,7 +576,7 @@ integrity_check`, run on a read snapshot so it works on a live database.
   the freelist); B+tree invariants (key order, balanced depth, separator
   keys); index entries match table rows; catalog consistency.
 - Page-level checks in M1 (every crash test ends with one), structural
-  checks in `m1/btree`, index and catalog checks in M2, exposed through the
+  checks in `m1/btree` (`Txn.checkIntegrity`, full mode only; docs/storage.md), index and catalog checks in M2, exposed through the
   driver, the C ABI and SQL in M4.
 
 ### Benchmarks against LMDB and RocksDB in M5
@@ -596,7 +597,9 @@ Resolved questions move to *Decisions* below.
 1. **Multi-process access** [M1]. Must two processes be able to open the same
    file at once (like SQLite), or is one process per file acceptable for
    v0.1? Multi-process needs shared-memory WAL index and file locks on every
-   platform.
+   platform. Snapshot readers inside one process exist and do not depend on
+   the answer: with several processes, the counts of open snapshots and mapped
+   views that hold back a checkpoint have to move into the shared memory too.
 2. **Supported platforms** [M1]. CI covers Linux and macOS. Is Windows a
    v0.1 target? It affects the OS layer and fsync/locking semantics. Are
    32-bit and big-endian targets in scope?
@@ -688,6 +691,18 @@ Resolved questions move to *Decisions* below.
    headers rewrites the table, like `VACUUM`. The alternative is a header on
    every value of every table, which costs about 9 bytes per value even
    when compression is never used, but gives LMDB tables a value checksum.
+
+29. **Tree key layout in storage-rel** [M2, before the catalog]. Trees share
+   one store, each entry's key starting with its tree id. Provisional
+   choice in `m1/btree`: a fixed 4-byte big-endian id, id 0 reserved, and no
+   record of the trees in the file. It is simple and allows 2^32 - 1 trees,
+   and costs 4 bytes per key (keys up to 507 bytes instead of 511). Open:
+   (a) fixed width or an order-preserving variable-length id (1 byte for the
+   first trees); (b) what id 0 or a low range is for (the catalog, file-wide
+   records such as the required modules); (c) who hands out ids and whether
+   an id may be used again after `DROP TABLE`; (d) how the vector and graph
+   engines share the key space with storage-rel, by ids from the same
+   sequence or by an engine byte in front.
 
 ## Decisions
 
