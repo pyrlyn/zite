@@ -32,6 +32,7 @@ const api = @import("api.zig");
 const vfs = @import("../os/vfs.zig");
 const pager_mod = @import("../pager/pager.zig");
 const format = @import("../pager/format.zig");
+const zid_check = @import("zid_check.zig");
 
 const Pager = pager_mod.Pager;
 const Page = pager_mod.Page;
@@ -43,7 +44,7 @@ pub const meta_page_type: PageType = @fromBackingInt(first_engine_type);
 pub const leaf_page_type: PageType = @fromBackingInt(first_engine_type + 1);
 pub const branch_page_type: PageType = @fromBackingInt(first_engine_type + 2);
 
-const meta_page: PageNumber = 1;
+pub const meta_page: PageNumber = 1;
 const meta_magic: u32 = 0x3144495A; // "ZID1"
 const meta_version: u32 = 1;
 const meta_magic_offset = 0;
@@ -52,16 +53,18 @@ const meta_root_offset = 8;
 const meta_height_offset = 12;
 const meta_count_offset = 16;
 
-const count_offset = 0;
-const cell_start_offset = 2;
-const garbage_offset = 4;
-const child_offset = 8;
-const node_header_size = 12;
-const slot_size = 2;
-const leaf_cell_header = 4;
-const branch_cell_header = 6;
-const branch_child_in_cell = 2;
-const leaf_value_len_in_cell = 2;
+// The node layout above; zid_check.zig reads it too.
+pub const count_offset = 0;
+pub const cell_start_offset = 2;
+pub const garbage_offset = 4;
+pub const reserved_offset = 6;
+pub const child_offset = 8;
+pub const node_header_size = 12;
+pub const slot_size = 2;
+pub const leaf_cell_header = 4;
+pub const branch_cell_header = 6;
+pub const branch_child_in_cell = 2;
+pub const leaf_value_len_in_cell = 2;
 /// Split bound: an entry may take at most 1/3 of a node, so any split of a
 /// full node plus one entry leaves both halves within a page.
 const entry_fraction = 3;
@@ -234,8 +237,9 @@ pub fn maxEntrySize(page_size: u32) usize {
 
 pub const Store = struct {
     allocator: std.mem.Allocator,
-    main: vfs.OsFile,
-    wal: vfs.OsFile,
+    /// The files `open` opened, closed with the store. Null when the caller
+    /// brought its own (`openFiles`).
+    files: ?Files,
     pager: Pager,
     root: PageNumber,
     height: u32,
@@ -243,6 +247,32 @@ pub const Store = struct {
     max_entry: usize,
     writer: bool = false,
     readers: u32 = 0,
+
+    const Files = struct { main: vfs.OsFile, wal: vfs.OsFile };
+
+    /// Opens the store on files the caller owns and keeps alive until after
+    /// `close`, for example `vfs.MemFile` in crash tests. An empty `main` is
+    /// a new database. `config.path` is not used.
+    pub fn openFiles(config: api.Config, main: vfs.File, wal: vfs.File) api.Error!*Store {
+        const self = try allocStore(config, null);
+        errdefer config.allocator.destroy(self);
+        self.attach(config, main, wal, false) catch |err| return mapError(err);
+        return self;
+    }
+
+    fn allocStore(config: api.Config, files: ?Files) !*Store {
+        const self = try config.allocator.create(Store);
+        self.* = .{
+            .allocator = config.allocator,
+            .files = files,
+            .pager = undefined,
+            .root = 0,
+            .height = 0,
+            .count = 0,
+            .max_entry = 0,
+        };
+        return self;
+    }
 
     pub fn open(config: api.Config) api.Error!*Store {
         return openInner(config) catch |err| mapError(err);
@@ -266,18 +296,15 @@ pub const Store = struct {
         var wal = try vfs.OsFile.open(config.io, cwd, wal_path, .{ .mode = .open_or_create, .lock = false });
         errdefer wal.close();
 
-        const self = try config.allocator.create(Store);
+        const self = try allocStore(config, .{ .main = main, .wal = wal });
         errdefer config.allocator.destroy(self);
-        self.* = .{
-            .allocator = config.allocator,
-            .main = main,
-            .wal = wal,
-            .pager = undefined,
-            .root = 0,
-            .height = 0,
-            .count = 0,
-            .max_entry = 0,
-        };
+        try self.attach(config, self.files.?.main.file(), self.files.?.wal.file(), created);
+        return self;
+    }
+
+    /// Opens or creates the database on `main` and `wal`. `created` is true
+    /// when this open created the main file.
+    fn attach(self: *Store, config: api.Config, main: vfs.File, wal: vfs.File, created: bool) !void {
         // `page_size` only matters for a new database (Pager.create checks
         // it); an existing one keeps its own, so an invalid value here must
         // not stop a reopen.
@@ -298,18 +325,18 @@ pub const Store = struct {
         // the first open failed) between creating the file and committing
         // the meta page. With `create`, finish it instead of refusing the
         // file as corrupt forever.
-        const empty = try self.main.file().length() == 0;
+        const empty = try main.length() == 0;
         self.pager = blk: {
-            if (created and empty) break :blk try Pager.create(config.allocator, self.main.file(), self.wal.file(), options);
+            if (created and empty) break :blk try Pager.create(config.allocator, main, wal, options);
             if (config.create and empty) {
                 // The log may still hold a committed header page (with
                 // durability off the main file write can be lost): open first.
-                break :blk Pager.open(config.allocator, self.main.file(), self.wal.file(), options) catch |err| switch (err) {
-                    error.NotADatabase => try Pager.create(config.allocator, self.main.file(), self.wal.file(), options),
+                break :blk Pager.open(config.allocator, main, wal, options) catch |err| switch (err) {
+                    error.NotADatabase => try Pager.create(config.allocator, main, wal, options),
                     else => return err,
                 };
             }
-            break :blk try Pager.open(config.allocator, self.main.file(), self.wal.file(), options);
+            break :blk try Pager.open(config.allocator, main, wal, options);
         };
         errdefer self.pager.deinit();
         if (config.create and self.pager.pageCount() <= meta_page) {
@@ -326,7 +353,6 @@ pub const Store = struct {
             if (self.height == 0 or self.height > max_height or self.root <= meta_page or self.root >= self.pager.pageCount()) return error.Corrupt;
         }
         self.max_entry = maxEntrySize(self.pager.pageSize());
-        return self;
     }
 
     /// Writes the meta page and an empty root leaf into a database that
@@ -368,8 +394,10 @@ pub const Store = struct {
         std.debug.assert(!self.writer and self.readers == 0);
         self.pager.checkpoint() catch {};
         self.pager.deinit();
-        self.wal.close();
-        self.main.close();
+        if (self.files) |*files| {
+            files.wal.close();
+            files.main.close();
+        }
         self.allocator.destroy(self);
     }
 
@@ -411,6 +439,9 @@ pub const Txn = struct {
     count: u64,
     version: u64 = 0,
     held: ?Page = null,
+    /// A put failed after it had begun to change the tree. The tree of this
+    /// transaction may miss entries, so it can only be thrown away.
+    broken: bool = false,
     cursors: u32 = 0,
     scratch: []u8,
 
@@ -447,6 +478,7 @@ pub const Txn = struct {
     /// Read access to a page: through the memory map in read transactions,
     /// through the cache (writable) in write transactions.
     fn fetch(self: *Txn, number: PageNumber) !Page {
+        if (self.broken) return error.BrokenTransaction;
         return if (self.write) self.pager().get(number) else self.pager().getReadOnly(number);
     }
 
@@ -493,6 +525,8 @@ pub const Txn = struct {
         const right_number: PageNumber = blk: {
             var leaf = try self.getLeaf(try self.descend(key, &path));
             defer leaf.release();
+            // From here on an error leaves a half-done change behind.
+            errdefer self.broken = true;
             const p = leaf.payload();
             const bound = leafLowerBound(p, key);
             if (bound.found) {
@@ -551,6 +585,7 @@ pub const Txn = struct {
             sep_len = first_key.len;
             break :blk right.number;
         };
+        errdefer self.broken = true;
         try self.insertParent(&path, @as(isize, @intCast(level)) - 1, sep_buf[0..sep_len], right_number);
     }
 
@@ -653,6 +688,24 @@ pub const Txn = struct {
         return true;
     }
 
+    /// Checks every page of the database as this transaction sees it: the
+    /// tree, the freelist and that nothing else is in the file. Fails with
+    /// the specific problem (see `zid_check.Problem`).
+    pub fn checkStructure(self: *Txn, allocator: std.mem.Allocator) zid_check.Error!zid_check.Stats {
+        self.release();
+        return zid_check.check(allocator, self.pager(), .{ .root = self.root, .height = self.height, .entries = self.count });
+    }
+
+    /// `checkStructure` with the errors of the storage interface. Returns
+    /// the number of entries.
+    pub fn checkIntegrity(self: *Txn, allocator: std.mem.Allocator) api.Error!u64 {
+        if (self.broken) return error.StorageFailure;
+        const stats = self.checkStructure(allocator) catch |err| {
+            return if (zid_check.isProblem(err)) error.Corrupt else mapError(err);
+        };
+        return stats.entries;
+    }
+
     pub fn cursor(self: *Txn) api.Error!*Cursor {
         const c = try self.store.allocator.create(Cursor);
         c.* = .{ .txn = self };
@@ -669,6 +722,11 @@ pub const Txn = struct {
         }
         const store = self.store;
         const frames_before = store.pager.walFrames();
+        if (self.broken) {
+            store.pager.rollback() catch {};
+            self.finish();
+            return error.StorageFailure;
+        }
         self.commitInner() catch |err| {
             // If the log sync failed, the commit frame is already in the log
             // and the pager keeps the transaction (see Pager.commit): follow
@@ -1061,6 +1119,80 @@ test "a commit whose sync fails leaves earlier keys readable" {
     }
 }
 
+test "a put that fails half-way cannot be committed" {
+    // Large values: most splits are of leaves only.
+    try failedPutTest(8, 40);
+    // Long keys: few fit in a branch, so splits go on above the leaf.
+    try failedPutTest(100, 8);
+}
+
+/// Lets a log write fail in the middle of random puts, once per fault point,
+/// and checks that a put that had begun to change the tree spoils its
+/// transaction, and nothing else.
+fn failedPutTest(comptime key_len: usize, comptime value_len: usize) !void {
+    const committed_keys = 300;
+    const fault_points = 40;
+    const max_puts = 2000;
+    const value: [value_len]u8 = @splat('v');
+    const makeKey = struct {
+        /// Scattered keys, so puts land in full leaves all over the tree.
+        fn f(buffer: *[key_len]u8, i: usize) []const u8 {
+            buffer.* = @splat('k');
+            std.mem.writeInt(u64, buffer[0..@sizeOf(u64)], std.hash.int(@as(u64, i)), .big);
+            return buffer;
+        }
+    }.f;
+    var key: [key_len]u8 = undefined;
+    var refused: usize = 0;
+    for (0..fault_points) |fault_point| {
+        var main = vfs.MemFile.init(std.testing.allocator);
+        defer main.deinit();
+        var log = vfs.MemFile.init(std.testing.allocator);
+        defer log.deinit();
+        const store = try Store.openFiles(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+            .path = "",
+            .engine = .zid,
+            .page_size = format.min_page_size,
+            .cache_pages = 8,
+            .autocheckpoint_frames = 0,
+        }, main.file(), log.file());
+        defer store.close();
+        // A different number of keys moves the failing write to another step.
+        const before = committed_keys + fault_point;
+        var txn = try store.begin(.write);
+        for (0..before) |i| try txn.put(makeKey(&key, i), &value);
+        try txn.commit();
+
+        txn = try store.begin(.write);
+        log.faults.fail_writes_after = log.stats.writes;
+        const failed_at = for (before..before + max_puts) |i| {
+            txn.put(makeKey(&key, i), &value) catch break i;
+        } else return error.TestUnexpectedResult;
+        log.faults = .{};
+        const broken = txn.broken;
+        if (broken) {
+            refused += 1;
+            // Nothing of the half-changed tree can be read or kept.
+            try std.testing.expectError(error.StorageFailure, txn.get(makeKey(&key, 0)));
+            try std.testing.expectError(error.StorageFailure, txn.put(makeKey(&key, failed_at), &value));
+            try std.testing.expectError(error.StorageFailure, txn.delete(makeKey(&key, 0)));
+            try std.testing.expectError(error.StorageFailure, txn.checkIntegrity(std.testing.allocator));
+            try std.testing.expectError(error.StorageFailure, txn.commit());
+        } else {
+            // It failed before it changed anything: the rest is still good.
+            try txn.commit();
+        }
+        txn = try store.begin(.read);
+        defer txn.abort();
+        const kept = if (broken) before else failed_at;
+        try std.testing.expectEqual(@as(u64, kept), (try txn.checkStructure(std.testing.allocator)).entries);
+        for (0..kept) |i| try std.testing.expect(try txn.get(makeKey(&key, i)) != null);
+    }
+    try std.testing.expect(refused > 0);
+}
+
 test "reopen refuses a meta page with an unknown version" {
     var db = TestDb.init();
     defer db.deinit();
@@ -1137,6 +1269,7 @@ test "a torn log tail after a crash keeps every earlier commit" {
         try std.testing.expectEqualStrings("1", (try txn.get("first")).?);
         // The second transaction's commit frame was torn: it is gone as a whole.
         try std.testing.expectEqual(null, try txn.get("second"));
+        try std.testing.expectEqual(@as(u64, 1), (try txn.checkStructure(std.testing.allocator)).entries);
         txn.abort();
         txn = try store.begin(.write);
         try txn.put("third", "3");
@@ -1149,6 +1282,7 @@ test "a torn log tail after a crash keeps every earlier commit" {
     try std.testing.expectEqualStrings("1", (try txn.get("first")).?);
     try std.testing.expectEqual(null, try txn.get("second"));
     try std.testing.expectEqualStrings("3", (try txn.get("third")).?);
+    try std.testing.expectEqual(@as(u64, 2), (try txn.checkStructure(std.testing.allocator)).entries);
 }
 
 test "branch split handles mixed long and short keys without overflowing the page" {
