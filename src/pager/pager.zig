@@ -12,7 +12,8 @@
 //! * `rollback` discards the open transaction.
 //! * `checkpoint` copies committed pages from the log into the main file
 //!   and empties the log. It also runs automatically after a commit once
-//!   the log holds `Options.autocheckpoint_frames` frames.
+//!   the log holds `Options.autocheckpoint_frames` frames. Free pages at
+//!   the end of the database are cut off, so the file can shrink.
 //!
 //! The main file is written only by checkpoint, so a crash never leaves it
 //! with a page the log cannot replace.
@@ -414,17 +415,7 @@ pub const Pager = struct {
         if (self.cache.pinnedCount() != 0) return error.PagePinned;
         if (!self.hasChanges()) return;
 
-        const committed_before = self.wal.committed_frames;
-        var next_header = self.header;
-        next_header.change_counter +%= 1;
-        self.appendTransaction(next_header) catch |err| {
-            if (self.wal.committed_frames == committed_before) self.discardTransaction();
-            return err;
-        };
-        self.header = next_header;
-        self.committed_header = next_header;
-        self.header_dirty = false;
-
+        try self.commitToLog();
         if (self.synchronous == .full) try self.wal.sync();
         if (self.autocheckpoint_frames != 0 and self.wal.committed_frames >= self.autocheckpoint_frames) {
             // The commit already succeeded; a failed checkpoint is retried
@@ -437,6 +428,22 @@ pub const Pager = struct {
         }
     }
 
+    /// Appends the open transaction to the log and makes it the committed
+    /// state. On error the transaction is rolled back, unless its commit
+    /// frame is already in the log.
+    fn commitToLog(self: *Pager) Error!void {
+        const committed_before = self.wal.committed_frames;
+        var next_header = self.header;
+        next_header.change_counter +%= 1;
+        self.appendTransaction(next_header) catch |err| {
+            if (self.wal.committed_frames == committed_before) self.discardTransaction();
+            return err;
+        };
+        self.header = next_header;
+        self.committed_header = next_header;
+        self.header_dirty = false;
+    }
+
     /// Discards the open transaction. Every page must be released first.
     pub fn rollback(self: *Pager) Error!void {
         if (self.cache.pinnedCount() != 0) return error.PagePinned;
@@ -444,13 +451,24 @@ pub const Pager = struct {
     }
 
     /// Copies the latest committed version of every page in the log into
-    /// the main file, syncs it, and empties the log. Fails with
-    /// `error.TransactionActive` if there are uncommitted changes.
+    /// the main file, syncs it, and empties the log. Free pages at the end
+    /// of the database are given back to the file system. Fails with
+    /// `error.TransactionActive` if there are uncommitted changes. No page
+    /// from `getReadOnly` may be in use: its bytes can change or go away.
     pub fn checkpoint(self: *Pager) Error!void {
         if (self.cache.pinnedCount() != 0) return error.PagePinned;
         if (self.hasChanges()) return error.TransactionActive;
         if (self.wal.committed_frames == 0) return;
         const sync_files = self.synchronous != .off;
+        // The shorter page count is committed to the log like any other
+        // change, so a crash finds either the old or the new end of the
+        // database, and the main file is cut only after the log is durable.
+        self.cutTrailingFreePages() catch |err| switch (err) {
+            // `allocate` reports a damaged freelist. It must not keep the
+            // log from being emptied.
+            error.CorruptFreelist, error.ChecksumMismatch, error.MisdirectedPage, error.UnexpectedPageType => {},
+            else => return err,
+        };
         // The log must be durable before the main file is overwritten: if
         // the copy is torn by a crash, recovery rebuilds it from the log.
         if (sync_files) try self.wal.sync();
@@ -461,14 +479,99 @@ pub const Pager = struct {
         self.checkpoint_count += 1;
     }
 
+    /// Takes the free pages at the end of the database off the freelist,
+    /// lowers the page count to match and commits that to the log. Does
+    /// nothing (after one page read) if the last page is in use; otherwise
+    /// reads the whole freelist.
+    fn cutTrailingFreePages(self: *Pager) Error!void {
+        if (self.header.freelist_count == 0) return;
+        {
+            var last = try self.getReadOnly(self.header.page_count - 1);
+            defer last.release();
+            if (last.pageType() != .freelist) return;
+        }
+        const chain = try self.readFreelist();
+        defer self.allocator.free(chain);
+        var is_free = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, self.header.page_count);
+        defer is_free.deinit(self.allocator);
+        for (chain) |number| is_free.set(number);
+        var page_count = self.header.page_count;
+        while (is_free.isSet(page_count - 1)) page_count -= 1;
+        if (page_count == self.header.page_count) return;
+
+        try self.shortenFreelist(chain, page_count);
+        try self.commitToLog();
+
+        // The database may grow again over the pages just cut.
+        for (self.cache.frames, 0..) |frame, i| {
+            if (frame.in_use and frame.page_number >= page_count) self.cache.discard(@intCast(i));
+        }
+    }
+
+    /// Lowers the page count to `page_count` and links every page of `chain`
+    /// that stays to the next one that stays. Writes only pages whose link
+    /// changes. On error the transaction is rolled back.
+    fn shortenFreelist(self: *Pager, chain: []const PageNumber, page_count: PageNumber) Error!void {
+        errdefer self.discardTransaction();
+        var kept: u32 = 0;
+        var head = format.null_page;
+        var previous = format.null_page;
+        var previous_next = format.null_page;
+        for (chain, 1..) |number, next_index| {
+            if (number >= page_count) continue;
+            if (previous == format.null_page) head = number else if (previous_next != number) try self.setFreelistLink(previous, number);
+            previous = number;
+            previous_next = if (next_index < chain.len) chain[next_index] else format.null_page;
+            kept += 1;
+        }
+        if (previous_next != format.null_page) try self.setFreelistLink(previous, format.null_page);
+        self.header.freelist_head = head;
+        self.header.freelist_count = kept;
+        self.header.page_count = page_count;
+        self.header_dirty = true;
+    }
+
+    /// The numbers of all free pages, in the order `allocate` would take
+    /// them. The caller frees the slice.
+    fn readFreelist(self: *Pager) Error![]PageNumber {
+        const chain = try self.allocator.alloc(PageNumber, self.header.freelist_count);
+        errdefer self.allocator.free(chain);
+        var number = self.header.freelist_head;
+        for (chain) |*entry| {
+            if (number == format.null_page or number >= self.header.page_count) return error.CorruptFreelist;
+            var page = try self.getReadOnly(number);
+            defer page.release();
+            if (page.pageType() != .freelist) return error.UnexpectedPageType;
+            entry.* = number;
+            number = format.FreelistPage.next(page.bytes());
+        }
+        // A chain with a cycle never ends, so it does not end here.
+        if (number != format.null_page) return error.CorruptFreelist;
+        return chain;
+    }
+
+    fn setFreelistLink(self: *Pager, number: PageNumber, next: PageNumber) Error!void {
+        var page = try self.get(number);
+        defer page.release();
+        format.FreelistPage.setNext(page.bytes(), next);
+        page.markDirty();
+    }
+
     /// Copies the latest committed version of every logged page into the
-    /// main file in page order, one write per run of consecutive pages.
+    /// main file in page order, one write per run of consecutive pages, and
+    /// cuts the file to the page count.
     fn copyLogToMain(self: *Pager) Error!void {
-        const entries = try self.allocator.alloc(wal_mod.Wal.LatestEntry, self.wal.index.count());
-        defer self.allocator.free(entries);
+        const entry_buffer = try self.allocator.alloc(wal_mod.Wal.LatestEntry, self.wal.index.count());
+        defer self.allocator.free(entry_buffer);
         var it = self.wal.latestCommitted();
         var n: usize = 0;
-        while (it.next()) |entry| : (n += 1) entries[n] = entry;
+        while (it.next()) |entry| {
+            // A page cut off since it was logged is not part of the database.
+            if (entry.page >= self.header.page_count) continue;
+            entry_buffer[n] = entry;
+            n += 1;
+        }
+        const entries = entry_buffer[0..n];
         std.mem.sort(wal_mod.Wal.LatestEntry, entries, {}, lessByPage);
 
         const page_size: usize = self.header.page_size;
@@ -486,6 +589,13 @@ pub const Pager = struct {
                 if (entry.page < self.verified.bit_length) self.verified.unset(entry.page);
             }
             i += run;
+        }
+        const wanted_length = self.offsetOf(self.header.page_count);
+        if (try self.file.length() > wanted_length) {
+            // The map must not reach past the end of the file, not even if
+            // cutting it fails half-way.
+            self.mapped_pages = @min(self.mapped_pages, self.header.page_count);
+            try self.file.setLength(wanted_length);
         }
         if (self.mapping) |m| {
             self.mapped_pages = mappedPageCount(try self.file.length(), m.bytes.len, self.header.page_size);
@@ -987,6 +1097,8 @@ test "allocate refuses a corrupt freelist without changing the header" {
                 number.* = page.number;
                 page.release();
             }
+            // A page in use at the end, so the checkpoint cuts nothing off.
+            _ = try allocateWithPattern(&pager, 0);
             // Freelist: pages[1] -> pages[0] -> end (two entries).
             try pager.free(pages[0]);
             try pager.free(pages[1]);
@@ -1225,6 +1337,127 @@ test "model test: random operations with evictions, rollbacks and reopens" {
     }
 }
 
+/// Allocates `count` consecutive pages. Page `i` of `numbers` holds the
+/// pattern for seed `i`.
+fn allocateMany(pager: *Pager, numbers: []PageNumber) !void {
+    for (numbers, 0..) |*number, seed| number.* = try allocateWithPattern(pager, seed);
+}
+
+test "a checkpoint cuts free pages off the end of the file" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    const live_pages = 3;
+    var numbers: [live_pages + 6]PageNumber = undefined;
+    {
+        var pager = try files.create(small_options);
+        defer pager.deinit();
+        try allocateMany(&pager, &numbers);
+        try pager.commit();
+        try pager.checkpoint();
+        try testing.expectEqual(@as(u64, 1 + numbers.len) * small_page_size, try files.db.file().length());
+
+        // Free pages in the middle stay; those at the end go. The freelist
+        // order mixes both, so links have to be repaired.
+        for ([_]usize{ 8, 1, 5, 7, 0, 3, 6, 4 }) |i| try pager.free(numbers[i]);
+        try pager.commit();
+        try testing.expectEqual(@as(PageNumber, 1 + numbers.len), pager.pageCount());
+        try pager.checkpoint();
+        try testing.expectEqual(@as(PageNumber, 1 + live_pages), pager.pageCount());
+        try testing.expectEqual(@as(u32, 2), pager.freePageCount());
+        try testing.expectEqual(@as(u32, 0), pager.walFrames());
+        try testing.expectEqual(@as(u64, 1 + live_pages) * small_page_size, try files.db.file().length());
+    }
+
+    var pager = try files.open(small_options);
+    defer pager.deinit();
+    try expectPagePattern(&pager, numbers[2], 2);
+    // The rest of the freelist works, and after it the file grows again
+    // over the pages that were cut.
+    try testing.expectEqual(numbers[0], try allocateWithPattern(&pager, 10));
+    try testing.expectEqual(numbers[1], try allocateWithPattern(&pager, 11));
+    try testing.expectEqual(numbers[3], try allocateWithPattern(&pager, 12));
+    try pager.commit();
+    try pager.checkpoint();
+    try expectPagePattern(&pager, numbers[2], 2);
+    try expectPagePattern(&pager, numbers[3], 12);
+}
+
+test "a checkpoint can cut every page but the header" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
+    defer pager.deinit();
+    var numbers: [2 * cache_mod.min_capacity]PageNumber = undefined;
+    try allocateMany(&pager, &numbers);
+    try pager.commit();
+    for (numbers) |number| try pager.free(number);
+    try pager.commit();
+    try pager.checkpoint();
+    try testing.expectEqual(@as(PageNumber, 1), pager.pageCount());
+    try testing.expectEqual(@as(u32, 0), pager.freePageCount());
+    try testing.expectEqual(@as(u64, small_page_size), try files.db.file().length());
+    try testing.expectEqual(numbers[0], try allocateWithPattern(&pager, 1));
+}
+
+test "a damaged freelist cuts nothing and does not stop a checkpoint" {
+    var files = TestFiles.init();
+    defer files.deinit();
+    var pager = try files.create(small_options);
+    defer pager.deinit();
+    var numbers: [4]PageNumber = undefined;
+    try allocateMany(&pager, &numbers);
+    for (numbers[1..]) |number| try pager.free(number);
+    // A page linked to itself: the chain never ends.
+    {
+        var page = try pager.get(numbers[2]);
+        defer page.release();
+        format.FreelistPage.setNext(page.bytes(), numbers[2]);
+        page.markDirty();
+    }
+    try pager.commit();
+    const count_before = pager.pageCount();
+    try pager.checkpoint();
+    try testing.expectEqual(@as(u32, 0), pager.walFrames());
+    try testing.expectEqual(count_before, pager.pageCount());
+    try testing.expectEqual(@as(u32, 3), pager.freePageCount());
+    try expectPagePattern(&pager, numbers[0], 0);
+}
+
+test "a failed cut leaves the database whole and the next checkpoint finishes it" {
+    const Fault = enum { log_write, log_sync, main_write };
+    for ([_]Fault{ .log_write, .log_sync, .main_write }) |fault| {
+        var files = TestFiles.init();
+        defer files.deinit();
+        var options = small_options;
+        options.synchronous = .normal;
+        var numbers: [6]PageNumber = undefined;
+        {
+            var pager = try files.create(options);
+            defer pager.deinit();
+            try allocateMany(&pager, &numbers);
+            for (numbers[1..]) |number| try pager.free(number);
+            try pager.commit();
+            switch (fault) {
+                .log_write => files.wal.faults.fail_writes_after = files.wal.stats.writes,
+                .log_sync => files.wal.faults.fail_syncs_after = files.wal.stats.syncs,
+                .main_write => files.db.faults.fail_writes_after = files.db.stats.writes,
+            }
+            try testing.expectError(error.InputOutput, pager.checkpoint());
+            files.wal.faults = .{};
+            files.db.faults = .{};
+            try testing.expect(!pager.hasChanges());
+            try expectPagePattern(&pager, numbers[0], 0);
+        }
+        var pager = try files.open(options);
+        defer pager.deinit();
+        try expectPagePattern(&pager, numbers[0], 0);
+        try pager.checkpoint();
+        try testing.expectEqual(@as(PageNumber, 2), pager.pageCount());
+        try testing.expectEqual(@as(u64, 2 * small_page_size), try files.db.file().length());
+        try expectPagePattern(&pager, numbers[0], 0);
+    }
+}
+
 const test_map_size: usize = 1 << 20;
 
 fn evictCache(pager: *Pager) !void {
@@ -1292,6 +1525,43 @@ test "read-only pages come from the memory map, and the log still wins" {
     try evictCache(&pager);
     try db.file().writeAt(&.{0xee}, @as(u64, number) * small_page_size + format.PageHeader.size);
     try testing.expectError(error.ChecksumMismatch, pager.getReadOnly(number));
+}
+
+test "the memory map follows a file that shrinks and grows again" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try vfs.OsFile.open(testing.io, tmp.dir, "db", .{ .mode = .create_new });
+    defer db.close();
+    var log = try vfs.OsFile.open(testing.io, tmp.dir, "db-wal", .{ .mode = .open_or_create, .lock = false });
+    defer log.close();
+    var options = small_options;
+    options.mmap_size = test_map_size;
+    var pager = try Pager.create(testing.allocator, db.file(), log.file(), options);
+    defer pager.deinit();
+
+    // Enough pages that the cut removes whole pages of the operating system.
+    const numbers = try testing.allocator.alloc(PageNumber, 256);
+    defer testing.allocator.free(numbers);
+    try allocateMany(&pager, numbers);
+    try pager.commit();
+    try pager.checkpoint();
+    try testing.expectEqual(pager.pageCount(), pager.mapped_pages);
+
+    for (numbers[1..]) |number| try pager.free(number);
+    try pager.commit();
+    try pager.checkpoint();
+    try testing.expectEqual(@as(u32, 2), pager.mapped_pages);
+    try testing.expectError(error.PageOutOfRange, pager.getReadOnly(numbers[1]));
+
+    try allocateMany(&pager, numbers[1..]);
+    try pager.commit();
+    try pager.checkpoint();
+    for (numbers[1..], 0..) |number, seed| {
+        var page = try pager.getReadOnly(number);
+        defer page.release();
+        try expectPattern(page.payload(), seed);
+    }
 }
 
 test "checkpoint refuses to run while a page is pinned" {

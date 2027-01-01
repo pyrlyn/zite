@@ -181,7 +181,7 @@ Depends on: `api.zig`, `pager.zig`, `format.zig`, `vfs.zig`. Details:
 
 | Path | Role |
 | --- | --- |
-| [bench/storage_bench.zig](../bench/storage_bench.zig) | Benchmark binary `zite-storage-bench`: one phase (`load`, `mixed`, `scan`, `single`) per process |
+| [bench/storage_bench.zig](../bench/storage_bench.zig) | Benchmark binary `zite-storage-bench`: one phase (`load`, `mixed`, `scan`, `single`, `delete`) per process |
 | [bench/run_storage_bench.py](../bench/run_storage_bench.py) | Runs every phase for both engines and writes `bench/results/storage.json` and `storage.md` |
 | [ci/cue/](../ci/cue) | CUE sources of the GitHub Actions workflows |
 | [ci/cue/gen.sh](../ci/cue/gen.sh) | Generates `.github/workflows/` from the CUE sources; `check` reports drift |

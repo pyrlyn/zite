@@ -50,7 +50,7 @@ Split into PRs:
 | --- | --- | --- |
 | `m1/pager` | File layer with crash/fault simulation, page format, page cache, pager, freelist, fuzz targets | ☑ merged (#2) |
 | `m1/wal` | WAL frames, commit records, WAL index, checkpoint, recovery, atomic commits, crash tests | ☑ merged (#4) |
-| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints; round 3: interleaved CRC-32C, map-backed cache fills, quieter benchmark phases. Open: ZID scan and random-load gap to LMDB, overflow pages, page merge on delete | ☑ merged (#5); edge-case conformance tests ☑ merged (#6); ZID speed round 3 ◐ in review (#7) |
+| `m1/storage-api` | `src/storage/api.zig` key-value storage interface; LMDB Engine (primary) and ZID Engine (fallback B+tree over the pager); conformance suite; storage benchmark (docs/storage.md); ZID speed round 2: memory-mapped reads, verify-once checksums, buffered log writes, coalesced checkpoints; round 3: interleaved CRC-32C, map-backed cache fills, quieter benchmark phases. Open: ZID scan and random-load gap to LMDB, overflow pages | ☑ merged (#5); edge-case conformance tests ☑ merged (#6); ZID speed round 3 ◐ in review (#7) |
 | `m1/btree` | `storage-rel` trees over the storage API (docs/storage-rel.md): insert, delete, seek, range scan, structural integrity check, property tests, crash tests with fault injection. Open: overflow pages (question 23), the tree key layout (question 29) | ◐ in review |
 | `m1/coverage` | Coverage job in CI | ☐ |
 
@@ -476,11 +476,12 @@ Proposal (open question 24):
 
 ### Vacuum and compaction
 
-Today the freelist never shrinks the file and spends one page per free page
-(see the `m1/pager` limitations). Proposal (open question 25):
+The freelist spends one page per free page (see the `m1/pager` limitations).
+Free pages before the last page in use stay in the file. Proposal (open
+question 25):
 
-- Truncate trailing free pages at checkpoint: cheap and automatic; an M1
-  follow-up after `m1/wal`.
+- Truncate trailing free pages at checkpoint: cheap and automatic. Done, with
+  the merge of nearly empty pages on delete.
 - A compact freelist (trunk pages that list many free pages) before files
   get large; M1–M2.
 - `VACUUM` and `VACUUM INTO 'file'`: rewrite live pages into a new, compact
