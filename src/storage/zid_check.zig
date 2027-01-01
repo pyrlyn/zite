@@ -61,6 +61,8 @@ pub const Error = Problem || pager_mod.Error || error{ShortRead};
 
 /// The tree to check, as a transaction sees it.
 pub const Tree = struct {
+    /// The commit that a read transaction sees; null for the newest state.
+    snapshot: ?pager_mod.Snapshot,
     root: PageNumber,
     height: u32,
     entries: u64,
@@ -87,10 +89,11 @@ pub fn isProblem(err: anyerror) bool {
 /// tree level plus one bit per page.
 pub fn check(allocator: std.mem.Allocator, pager: *Pager, tree: Tree) Error!Stats {
     if (tree.height == 0 or tree.height > zid.max_height) return error.BadHeight;
+    const page_count = if (tree.snapshot) |snapshot| snapshot.page_count else pager.pageCount();
     const payload_size = pager.pageSize() - format.PageHeader.size;
     const nodes = try allocator.alloc(u8, payload_size * tree.height);
     defer allocator.free(nodes);
-    var visited = try std.DynamicBitSetUnmanaged.initEmpty(allocator, pager.pageCount());
+    var visited = try std.DynamicBitSetUnmanaged.initEmpty(allocator, page_count);
     defer visited.deinit(allocator);
     visited.set(format.header_page_number);
     visited.set(zid.meta_page);
@@ -98,6 +101,7 @@ pub fn check(allocator: std.mem.Allocator, pager: *Pager, tree: Tree) Error!Stat
     var walk: Walk = .{
         .allocator = allocator,
         .pager = pager,
+        .snapshot = tree.snapshot,
         .height = tree.height,
         .max_entry = zid.maxEntrySize(pager.pageSize()),
         .payload_size = payload_size,
@@ -107,7 +111,7 @@ pub fn check(allocator: std.mem.Allocator, pager: *Pager, tree: Tree) Error!Stat
     defer walk.cells.deinit(allocator);
     try walk.node(tree.root, 0, null, null);
     try walk.freelist();
-    if (visited.count() != pager.pageCount()) return error.PageUnreachable;
+    if (visited.count() != page_count) return error.PageUnreachable;
     if (walk.stats.entries != tree.entries) return error.BadEntryCount;
     return walk.stats;
 }
@@ -124,6 +128,7 @@ const Cell = struct {
 const Walk = struct {
     allocator: std.mem.Allocator,
     pager: *Pager,
+    snapshot: ?pager_mod.Snapshot,
     height: u32,
     max_entry: usize,
     payload_size: usize,
@@ -146,7 +151,7 @@ const Walk = struct {
         const is_leaf = level + 1 == self.height;
         const p = self.nodes[level * self.payload_size ..][0..self.payload_size];
         {
-            var page = try self.pager.get(number);
+            var page = try self.fetch(number);
             defer page.release();
             const expected = if (is_leaf) zid.leaf_page_type else zid.branch_page_type;
             if (page.pageType() != expected) return error.WrongPageType;
@@ -220,17 +225,22 @@ const Walk = struct {
         return count;
     }
 
+    fn fetch(self: *Walk, number: PageNumber) Error!pager_mod.Page {
+        return if (self.snapshot) |snapshot| self.pager.getSnapshot(snapshot, number) else self.pager.get(number);
+    }
+
     fn freelist(self: *Walk) Error!void {
-        var number = self.pager.header.freelist_head;
+        var number = if (self.snapshot) |snapshot| snapshot.freelist_head else self.pager.header.freelist_head;
+        const expected = if (self.snapshot) |snapshot| snapshot.freelist_count else self.pager.freePageCount();
         while (number != format.null_page) {
             try self.visit(number);
-            var page = try self.pager.get(number);
+            var page = try self.fetch(number);
             defer page.release();
             if (page.pageType() != .freelist) return error.WrongPageType;
             self.stats.free_pages += 1;
             number = format.FreelistPage.next(page.bytes());
         }
-        if (self.stats.free_pages != self.pager.freePageCount()) return error.BadFreelistLength;
+        if (self.stats.free_pages != expected) return error.BadFreelistLength;
     }
 };
 
@@ -342,6 +352,7 @@ fn expectProblem(expected: Problem, damage: *const fn (db: *Damaged) anyerror!vo
     try testing.expectEqual(@as(u32, Damaged.free_pages), stats.free_pages);
     try testing.expect(db.store.height >= 3);
     try damage(&db);
+    try db.store.pager.commit();
     try testing.expectError(expected, db.check());
     // The storage interface reports every problem as damage.
     const txn = try db.store.begin(.read);
@@ -466,6 +477,7 @@ test "the check names what is wrong with the rest of the file" {
     try expectProblem(error.BadFreelistLength, struct {
         fn damage(db: *Damaged) !void {
             db.store.pager.header.freelist_count += 1;
+            db.store.pager.header_dirty = true;
         }
     }.damage);
     try expectProblem(error.WrongPageType, struct {

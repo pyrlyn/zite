@@ -441,8 +441,8 @@ before M3 freezes the storage API.
 | LMDB feature | Zite plan status | Milestone |
 | --- | --- | --- |
 | mmap B+tree | Done: the LMDB Engine (primary) is LMDB's mmap B+tree. The ZID Engine (fallback) reads clean pages from a read-only map of the main file, on top of its page cache (`Config.mmap_reads`). | M1 (#5) |
-| Copy-on-write MVCC | Through the LMDB Engine. The ZID Engine keeps the WAL design: snapshots come from the WAL and main-file pages are updated in place at checkpoint. Snapshot readers running beside a writer are not wired into the storage interface yet. | M1 (#5); readers M1–M2 |
-| One writer, many readers | Planned (decided 2026-12-12). | M1–M2 |
+| Copy-on-write MVCC | Through the LMDB Engine. The ZID Engine keeps the WAL design: snapshots come from the WAL and main-file pages are updated in place at checkpoint. Readers keep their snapshot beside a writer; a checkpoint waits for them. | M1 (#5); readers M1–M2 |
+| One writer, many readers | In one process and with calls that do not overlap. Threads need locks in the pager; several processes wait for open question 1. | M1–M2 |
 | Crash safety without a WAL | Through the LMDB Engine. The ZID Engine gets atomic commits and crash recovery from the WAL plus per-page checksums. | M1 (#4, #5) |
 | Nested transactions | Not in the plan yet. Proposed as savepoints (child dirty-page overlays) that also back SQL `SAVEPOINT`. | M2 |
 | Named databases | Partly: one file holds many tables and indexes through the catalog. A catalog tree of named B+trees is proposed for option B. | M1 (`m1/btree`) – M2 (catalog) |
@@ -597,7 +597,9 @@ Resolved questions move to *Decisions* below.
 1. **Multi-process access** [M1]. Must two processes be able to open the same
    file at once (like SQLite), or is one process per file acceptable for
    v0.1? Multi-process needs shared-memory WAL index and file locks on every
-   platform.
+   platform. Snapshot readers inside one process exist and do not depend on
+   the answer: with several processes, the counts of open snapshots and mapped
+   views that hold back a checkpoint have to move into the shared memory too.
 2. **Supported platforms** [M1]. CI covers Linux and macOS. Is Windows a
    v0.1 target? It affects the OS layer and fsync/locking semantics. Are
    32-bit and big-endian targets in scope?

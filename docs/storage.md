@@ -36,8 +36,12 @@ indexes are built on this interface as [[storage-rel|storage-rel trees]].
 Contract shared by both engines (enforced by src/storage/conformance_test.zig):
 
 - Keys: 1 to 511 bytes (max_key_len), ordered bytewise.
-- One transaction at a time per store; a second begin returns
-  TransactionActive.
+- One write transaction at a time; a second begin(.write) returns
+  TransactionActive. Any number of read transactions may be open next to it
+  (LMDB: up to 126). Each sees the last commit before its begin until it
+  ends.
+- Calls on one store must not overlap: the store takes no lock, so a program
+  with several threads has to serialize them.
 - Slices returned by get and cursor moves stay valid until the next call on
   the same transaction or cursor, or until the transaction ends.
 - Close every cursor before commit or abort (commit returns CursorsOpen).
@@ -83,11 +87,11 @@ setting.
 
 Speed features (round 2):
 
-- Memory-mapped reads. Read transactions get clean pages straight from a
-  read-only map of the main file (Pager.getReadOnly): no copy, no cache
-  frame, no system call. Pages newer in the log, dirty pages and pages
-  past the map go through the cache as before. Write transactions always
-  use the cache. Turn it off with Config.mmap_reads = false.
+- Memory-mapped reads. Read transactions get pages straight from a
+  read-only map of the main file (Pager.getSnapshot): no copy, no cache
+  frame, no system call. Pages newer in the log and pages past the map go
+  through the cache for snapshots. Write transactions always use the
+  writer's cache. Turn it off with Config.mmap_reads = false.
 - Verify once. A page's checksum is checked the first time it is read
   from the main file after open, not on every cache fill or map access. A
   checkpoint that rewrites a page clears its mark, so the new bytes are
@@ -213,8 +217,12 @@ neighbour page that cannot be read.
   resident memory, as with LMDB, so a full scan's peak RSS approaches the
   file size (still about half of LMDB's, since the file is about half the
   size). These are clean, reclaimable file pages. Set mmap_reads = false to
-  keep RSS at the 64 MiB cache, at a lower scan speed. Single process, single transaction
-  at a time; snapshot readers concurrent with a writer are not wired yet.
+  keep RSS at the 64 MiB cache, at a lower scan speed. Pages read from
+  the log, or with the map off, go to a second cache of up to the same size.
+- ZID: single process, and one thread at a time (see the contract above). No
+  checkpoint runs while a read transaction is open, so the log grows until a
+  commit finds no reader; a program whose reads always overlap never
+  checkpoints.
 - LMDB: map size is fixed at open; values are limited only by the map.
 - ZID fault injection at the storage level runs on in-memory files
   (MemFile); on real files there is one torn-log scenario. LMDB does its own
