@@ -16,7 +16,7 @@
 //! | 0      | 8    | magic `"ZiteWAL\x01"`                   |
 //! | 8      | 4    | WAL format version                      |
 //! | 12     | 4    | page size                               |
-//! | 16     | 8    | salt, changed on every reset            |
+//! | 16     | 8    | salt: random, changed on every reset    |
 //! | 24     | 4    | reserved, 0                             |
 //! | 28     | 4    | CRC-32C of bytes [0, 28)                |
 //!
@@ -185,6 +185,14 @@ pub const Wal = struct {
     /// part-way. The next append writes it again before any frame.
     header_stale: bool = false,
 
+    /// A random salt for a log whose previous salt is unknown, so no frame
+    /// an older log left behind can match the new header.
+    pub fn randomSalt(file: vfs.File) u64 {
+        var bytes: [@sizeOf(u64)]u8 = undefined;
+        file.random(&bytes);
+        return std.mem.readInt(u64, &bytes, .little);
+    }
+
     /// Truncates `file` and starts an empty log with `salt`. Syncs unless
     /// `sync` is false.
     pub fn create(allocator: std.mem.Allocator, file: vfs.File, page_size: u32, salt: u64, sync_file: bool) Error!Wal {
@@ -201,12 +209,13 @@ pub const Wal = struct {
 
     /// Opens the log in `file` and recovers every committed transaction.
     /// A missing, damaged or foreign header (wrong page size) means the
-    /// main file is authoritative: the log is reset to empty.
+    /// main file is authoritative: the log is reset to empty, with a salt
+    /// that its old frames do not carry.
     pub fn open(allocator: std.mem.Allocator, file: vfs.File, page_size: u32, sync_file: bool) (Error || error{ShortRead})!Wal {
         var header_bytes: [WalHeader.size]u8 = undefined;
         const read = try file.readAt(&header_bytes, 0);
         const decoded = if (read == header_bytes.len) WalHeader.decode(&header_bytes) else null;
-        const header = decoded orelse return create(allocator, file, page_size, 0, sync_file);
+        const header = decoded orelse return create(allocator, file, page_size, randomSalt(file), sync_file);
         if (header.page_size != page_size) return create(allocator, file, page_size, header.salt +% 1, sync_file);
 
         var self: Wal = .{
@@ -694,6 +703,51 @@ test "a damaged or foreign header resets the log" {
     var wal = try Wal.open(testing.allocator, mem.file(), test_page_size, true);
     defer wal.deinit();
     try testing.expectEqual(@as(FrameNumber, 0), wal.committed_frames);
+}
+
+test "a log reset after a damaged header rejects the frames it held" {
+    var mem = MemFile.init(testing.allocator);
+    defer mem.deinit();
+    var page: [test_page_size]u8 = undefined;
+    const page_count = 2;
+    const old_salts = [_]u64{ 0, 1, std.math.maxInt(u64) };
+    var old_frame: [FrameHeader.size + test_page_size]u8 = undefined;
+    for (old_salts) |old_salt| {
+        {
+            var wal = try Wal.create(testing.allocator, mem.file(), test_page_size, old_salt, true);
+            defer wal.deinit();
+            testPage(&page, 1, 'a');
+            try wal.append(1, &page, page_count);
+        }
+        try mem.file().readExactAt(&old_frame, WalHeader.size);
+        try mem.file().writeAt("garbage", 0);
+        {
+            var wal = try Wal.open(testing.allocator, mem.file(), test_page_size, true);
+            defer wal.deinit();
+            try testing.expect(wal.header.salt != old_salt);
+        }
+        // Simulate a file system that resurrected the old frame after the
+        // truncation: the new salt rejects it.
+        try mem.file().writeAt(&old_frame, WalHeader.size);
+        var wal = try Wal.open(testing.allocator, mem.file(), test_page_size, true);
+        defer wal.deinit();
+        try testing.expectEqual(@as(FrameNumber, 0), wal.committed_frames);
+    }
+}
+
+test "a log file on disk gets a new salt on every reset after damage" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try vfs.OsFile.open(testing.io, tmp.dir, "log" ++ file_suffix, .{ .mode = .create_new });
+    defer file.close();
+    var salts: [3]u64 = undefined;
+    for (&salts, 0..) |*salt, i| {
+        try file.file().writeAt("garbage", 0);
+        var wal = try Wal.open(testing.allocator, file.file(), test_page_size, false);
+        defer wal.deinit();
+        salt.* = wal.header.salt;
+        for (salts[0..i]) |earlier| try testing.expect(salt.* != earlier);
+    }
 }
 
 fn fuzzRecovery(_: void, smith: *testing.Smith) anyerror!void {

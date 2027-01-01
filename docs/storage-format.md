@@ -17,7 +17,7 @@ later M1 PRs.
 ### File layer (`src/os/vfs.zig`)
 
 All I/O goes through `vfs.File`: positional `readAt`/`writeAt`, `sync`,
-`length` and `setLength`. Errors are folded into one closed set
+`length`, `setLength` and `random`. Errors are folded into one closed set
 (`InputOutput`, `NoSpaceLeft`, `FileTooBig`, `AccessDenied`, `Canceled`,
 `OutOfMemory`).
 
@@ -100,7 +100,7 @@ WAL header (32 bytes):
 | 0 | 8 | magic `"ZiteWAL\x01"` |
 | 8 | 4 | WAL format version (currently 1) |
 | 12 | 4 | page size |
-| 16 | 8 | salt, changed on every reset |
+| 16 | 8 | salt: random for a new log, changed on every reset |
 | 24 | 4 | reserved, 0 |
 | 28 | 4 | CRC-32C of bytes [0, 28) |
 
@@ -124,7 +124,8 @@ frame whose salt or chained checksum does not match: a torn frame, a frame
 from before the last reset, or the end of the file. Every transaction up to
 the last valid commit frame is kept; anything after it is dropped. A log
 with a missing or damaged header, or a header for another page size, means
-the main file is authoritative: the log is reset.
+the main file is authoritative: the log is reset. When the old salt cannot be
+read, the new one is random (`vfs.File.random`), so no old frame can match it.
 
 An in-memory **index** maps each page to its committed frames in order, so
 lookups can be bounded by a snapshot (`findCommitted(page, snapshot)`), which
@@ -133,13 +134,20 @@ the transaction manager will use for snapshot readers.
 **Checkpoint** copies the latest committed frame of each page into the main
 file, then empties the log:
 
-1. sync the log (so the copy can be redone if it is torn);
-2. write the pages into the main file;
-3. sync the main file;
-4. truncate the log, write a header with a new salt, sync it.
+1. if the last page of the database is free, take all free pages at the end
+   off the freelist, lower the page count, and commit both to the log;
+2. sync the log (so the copy can be redone if it is torn);
+3. write the pages into the main file and cut it to the page count;
+4. sync the main file;
+5. truncate the log, write a header with a new salt, sync it.
 
 A crash at any step leaves either the old log (replayed again; copying is
-idempotent) or an empty log over a fully synced main file. The new salt
+idempotent) or an empty log over a fully synced main file. Step 1 is an
+ordinary commit, so a crash leaves the old or the new page count, and the
+main file is cut only when the log with the new one is durable. A file that
+is longer than its page count says is valid; the next checkpoint cuts it.
+A freelist that turns out to be damaged in step 1 is left as it is and the
+checkpoint goes on. The new salt
 rejects any old frame that a file system might resurrect after the
 truncation.
 
@@ -223,10 +231,10 @@ What the tests cover:
 | Fuzz | header decode and page verify never crash on arbitrary bytes; header encode/decode round-trips for arbitrary valid headers |
 | File layer | `MemFile` durability model, torn writes are all-or-nothing per sector, fault injection; `OsFile` round-trip and lock conflict |
 | Cache | empty frames first, pinned frames never evicted, `CacheFull`, clock second chance |
-| WAL | header round-trip and damage, pending vs committed visibility, snapshot lookups, rollback overwrite, recovery drops the uncommitted tail, stops at a torn frame, rejects frames from before a reset, resets on a damaged or foreign header |
+| WAL | header round-trip and damage, pending vs committed visibility, snapshot lookups, rollback overwrite, recovery drops the uncommitted tail, stops at a torn frame, rejects frames from before a reset, resets on a damaged or foreign header, a reset after a damaged header rejects the old frames |
 | Fuzz (WAL) | recovery never crashes on a log with arbitrary bytes written anywhere |
 | Fuzz corpus | every file in `src/pager/fuzz_corpus/` runs through its fuzz target in each test run and leads to the outcome in its name |
-| Pager | create/commit/reopen on `MemFile` and on a real file, commits stay in the log until checkpoint, uncommitted changes vanish on reopen, rollback (including evicted pages and pages re-read from uncommitted frames), pinned-page and open-transaction checks, automatic checkpoints, failed automatic checkpoint, failed commit rolls back, freelist reuse, double free, corrupt freelist, range checks, header damage, a torn main header replaced from the log, corrupted and misdirected pages, I/O errors leave the pager usable, model test with 8 seeds × 400 random operations including commit, rollback, checkpoint and reopen |
+| Pager | create/commit/reopen on `MemFile` and on a real file, commits stay in the log until checkpoint, uncommitted changes vanish on reopen, rollback (including evicted pages and pages re-read from uncommitted frames), pinned-page and open-transaction checks, automatic checkpoints, failed automatic checkpoint, failed commit rolls back, freelist reuse, double free, corrupt freelist, range checks, header damage, a torn main header replaced from the log, free pages at the end cut off by a checkpoint (freelist relinked, file grows again, mapped file, I/O errors at each step, damaged freelist), corrupted and misdirected pages, I/O errors leave the pager usable, model test with 8 seeds × 400 random operations including commit, rollback, checkpoint and reopen |
 | Crash (`recovery_test.zig`) | 150 scenarios each for `full` and `normal`: random transactions, a fault armed at a random point that fires during a commit, an eviction or a checkpoint, then a power loss that tears unsynced writes of both files at quarter-page granularity. Recovery must open, return exactly an allowed committed state (never a mix), and accept new transactions. After each reopen every page has a valid checksum and is live or on the freelist, never both |
 
 The crash suite was checked by planting bugs one at a time; each of these
@@ -250,7 +258,8 @@ re-read from uncommitted frames (caught by its regression test).
 - A transaction larger than the cache spills uncommitted frames into the
   log, so huge transactions grow the log until they commit.
 - One opener per file (exclusive lock); no shared or read-only opening yet.
-- The freelist uses one page per free page and never shrinks the file.
+- The freelist uses one page per free page. A checkpoint gives back only the
+  free pages at the end of the file, and reads the whole freelist to do it.
 - `mise run fuzz` builds in ReleaseSafe: on x86-64, Debug builds use Zig's
   self-hosted backend, which produces no coverage data for the fuzzer
   (CI failed with "pcs_len was zero" before this was fixed).

@@ -187,7 +187,8 @@ Tables declare their engine: `CREATE TABLE t (...) USING graph`. Without
 ### Engines
 
 - **storage-rel** (default): B+tree row store keyed by primary key (or a
-  hidden row id), with B+tree secondary indexes.
+  hidden row id), with B+tree secondary indexes. Its trees exist
+  ([[storage-rel|storage-rel trees]]); rows and indexes on them come in M2.
 - **storage-vector**: vector columns with exact search and HNSW ANN search,
   metrics L2, cosine and inner product.
 - **storage-graph**: nodes and edges with adjacency indexes and traversal

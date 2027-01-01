@@ -39,7 +39,8 @@ const max_operations_per_transaction = 6;
 const max_fault_delay = 40;
 
 /// A database state: live pages and the pattern seed each holds, plus the
-/// page count (live pages + free pages + header page).
+/// page count (live pages + free pages + header page) without any cut at a
+/// checkpoint.
 const State = struct {
     pages: std.AutoArrayHashMapUnmanaged(PageNumber, u64) = .empty,
     page_count: PageNumber = 1,
@@ -54,7 +55,8 @@ const State = struct {
 
     /// True if the pager's committed content equals this state.
     fn matches(self: *const State, pager: *Pager) !bool {
-        if (pager.pageCount() != self.page_count) return false;
+        // A checkpoint cuts free pages off the end, whenever it runs.
+        if (pager.pageCount() > self.page_count) return false;
         if (pager.pageCount() - 1 != self.pages.count() + pager.freePageCount()) return false;
         var it = self.pages.iterator();
         while (it.next()) |entry| {

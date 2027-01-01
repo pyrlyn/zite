@@ -25,6 +25,10 @@ pub const pager = struct {
 /// ZID Engine. See docs/storage.md.
 pub const storage = @import("storage/api.zig");
 
+/// storage-rel: ordered trees for tables and indexes, on top of the storage
+/// layer. See docs/storage-rel.md.
+pub const rel = @import("storage/rel/tree.zig");
+
 /// Version string of the Zite library, taken from build.zig.zon.
 pub const version_string: []const u8 = build_options.version;
 
@@ -42,6 +46,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = vfs;
     _ = storage;
+    _ = rel;
     _ = pager.format;
     _ = pager.cache;
     _ = pager.wal;
