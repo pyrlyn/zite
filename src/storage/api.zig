@@ -91,6 +91,10 @@ pub const Error = error{
     EngineNotCompiled,
     FileNotFound,
     DatabaseLocked,
+    /// The system refused a lock because waiting for it would never end
+    /// (LMDB Engine). Unlike `DatabaseLocked`, retrying does not help while
+    /// the other locks are held.
+    Deadlock,
     /// Zero-length key or key longer than `max_key_len`.
     InvalidKey,
     /// The key and value do not fit the engine's entry size limit.

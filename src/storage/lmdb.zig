@@ -38,9 +38,11 @@ const mdb_success: c_int = 0;
 const mdb_notfound: c_int = -30798;
 const mdb_map_full: c_int = -30792;
 const mdb_bad_valsize: c_int = -30781;
-const errno_enoent: c_int = 2;
-const errno_eagain: c_int = 35;
-const errno_eagain_linux: c_int = 11;
+// LMDB passes system errors through as positive errno values, and their
+// numbers differ per system (35 is EAGAIN on macOS and EDEADLK on Linux).
+const errno_enoent = errno(.NOENT);
+const errno_eagain = errno(.AGAIN);
+const errno_edeadlk = errno(.DEADLK);
 const file_mode: c_uint = 0o644;
 
 const op_first: c_int = 0;
@@ -49,13 +51,18 @@ const op_next: c_int = 8;
 const op_prev: c_int = 12;
 const op_set_range: c_int = 17;
 
+fn errno(code: std.posix.E) c_int {
+    return @backingInt(code);
+}
+
 fn check(rc: c_int) api.Error!void {
     return switch (rc) {
         mdb_success => {},
         mdb_map_full => error.MapFull,
         mdb_bad_valsize => error.ValueTooLarge,
         errno_enoent => error.FileNotFound,
-        errno_eagain, errno_eagain_linux => error.DatabaseLocked,
+        errno_eagain => error.DatabaseLocked,
+        errno_edeadlk => error.Deadlock,
         else => error.StorageFailure,
     };
 }
@@ -223,6 +230,13 @@ pub const Cursor = struct {
         self.txn.store.allocator.destroy(self);
     }
 };
+
+test "system errors follow the running system's errno values" {
+    try std.testing.expectError(error.FileNotFound, check(errno(.NOENT)));
+    try std.testing.expectError(error.DatabaseLocked, check(errno(.AGAIN)));
+    try std.testing.expectError(error.Deadlock, check(errno(.DEADLK)));
+    try std.testing.expectError(error.StorageFailure, check(errno(.IO)));
+}
 
 test "Store.begin aborts the LMDB transaction if Txn allocation fails" {
     var tmp = std.testing.tmpDir(.{});

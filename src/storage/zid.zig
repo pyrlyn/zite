@@ -999,7 +999,7 @@ const FailingSyncFile = struct {
     inner: vfs.File,
     fail_sync: bool = false,
 
-    const vtable: vfs.File.VTable = .{ .readAt = readAt, .writeAt = writeAt, .sync = sync, .length = length, .setLength = setLength };
+    const vtable: vfs.File.VTable = .{ .readAt = readAt, .writeAt = writeAt, .sync = sync, .length = length, .setLength = setLength, .random = random };
 
     fn file(self: *FailingSyncFile) vfs.File {
         return .{ .ptr = self, .vtable = &vtable };
@@ -1022,6 +1022,9 @@ const FailingSyncFile = struct {
     }
     fn setLength(ptr: *anyopaque, new_length: u64) vfs.Error!void {
         return from(ptr).inner.setLength(new_length);
+    }
+    fn random(ptr: *anyopaque, buffer: []u8) void {
+        from(ptr).inner.random(buffer);
     }
 };
 
