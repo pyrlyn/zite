@@ -27,6 +27,8 @@ documentation. The repository root is the vault; notes live in `docs/`.
 
 - [[docs/storage|Storage layer]]: the key-value interface, the LMDB Engine and the ZID
   Engine, how to pick one, tests and limitations.
+- [[storage-rel|storage-rel trees]]: the ordered stores behind tables and indexes: key
+  layout, contract, limits and tests.
 - [[storage-format|Storage format, file layer, pager and WAL]]: on-disk layout, page
   cache, write-ahead log, recovery, durability levels.
 

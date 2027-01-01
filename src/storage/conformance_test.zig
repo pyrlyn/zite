@@ -217,6 +217,7 @@ fn modelCheck(engine: api.EngineKind, mmap_reads: bool) !void {
         var count: usize = 0;
         while (try range.next()) |entry| : (count += 1) try testing.expectEqualSlices(u8, &live.items[100 + count], entry.key);
         try testing.expectEqual(100, count);
+        try testing.expectEqual(@as(u64, live.items.len), try txn.checkIntegrity(testing.allocator));
     }
 }
 

@@ -17,7 +17,7 @@ later M1 PRs.
 ### File layer (`src/os/vfs.zig`)
 
 All I/O goes through `vfs.File`: positional `readAt`/`writeAt`, `sync`,
-`length` and `setLength`. Errors are folded into one closed set
+`length`, `setLength` and `random`. Errors are folded into one closed set
 (`InputOutput`, `NoSpaceLeft`, `FileTooBig`, `AccessDenied`, `Canceled`,
 `OutOfMemory`).
 
@@ -100,7 +100,7 @@ WAL header (32 bytes):
 | 0 | 8 | magic `"ZiteWAL\x01"` |
 | 8 | 4 | WAL format version (currently 1) |
 | 12 | 4 | page size |
-| 16 | 8 | salt, changed on every reset |
+| 16 | 8 | salt: random for a new log, changed on every reset |
 | 24 | 4 | reserved, 0 |
 | 28 | 4 | CRC-32C of bytes [0, 28) |
 
@@ -124,7 +124,8 @@ frame whose salt or chained checksum does not match: a torn frame, a frame
 from before the last reset, or the end of the file. Every transaction up to
 the last valid commit frame is kept; anything after it is dropped. A log
 with a missing or damaged header, or a header for another page size, means
-the main file is authoritative: the log is reset.
+the main file is authoritative: the log is reset. When the old salt cannot be
+read, the new one is random (`vfs.File.random`), so no old frame can match it.
 
 An in-memory **index** maps each page to its committed frames in order, so
 lookups can be bounded by a snapshot (`findCommitted(page, snapshot)`), which
@@ -230,7 +231,7 @@ What the tests cover:
 | Fuzz | header decode and page verify never crash on arbitrary bytes; header encode/decode round-trips for arbitrary valid headers |
 | File layer | `MemFile` durability model, torn writes are all-or-nothing per sector, fault injection; `OsFile` round-trip and lock conflict |
 | Cache | empty frames first, pinned frames never evicted, `CacheFull`, clock second chance |
-| WAL | header round-trip and damage, pending vs committed visibility, snapshot lookups, rollback overwrite, recovery drops the uncommitted tail, stops at a torn frame, rejects frames from before a reset, resets on a damaged or foreign header |
+| WAL | header round-trip and damage, pending vs committed visibility, snapshot lookups, rollback overwrite, recovery drops the uncommitted tail, stops at a torn frame, rejects frames from before a reset, resets on a damaged or foreign header, a reset after a damaged header rejects the old frames |
 | Fuzz (WAL) | recovery never crashes on a log with arbitrary bytes written anywhere |
 | Pager | create/commit/reopen on `MemFile` and on a real file, commits stay in the log until checkpoint, uncommitted changes vanish on reopen, rollback (including evicted pages and pages re-read from uncommitted frames), pinned-page and open-transaction checks, automatic checkpoints, failed automatic checkpoint, failed commit rolls back, freelist reuse, double free, corrupt freelist, range checks, header damage, a torn main header replaced from the log, free pages at the end cut off by a checkpoint (freelist relinked, file grows again, mapped file, I/O errors at each step, damaged freelist), corrupted and misdirected pages, I/O errors leave the pager usable, model test with 8 seeds × 400 random operations including commit, rollback, checkpoint and reopen |
 | Crash (`recovery_test.zig`) | 150 scenarios each for `full` and `normal`: random transactions, a fault armed at a random point that fires during a commit, an eviction or a checkpoint, then a power loss that tears unsynced writes of both files at quarter-page granularity. Recovery must open, return exactly an allowed committed state (never a mix), and accept new transactions |

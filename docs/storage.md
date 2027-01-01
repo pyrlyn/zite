@@ -24,12 +24,14 @@ engines is a config value; nothing else changes.
     Store.begin(.read | .write) -> Txn
     Txn.get(key) -> ?[]const u8            Txn.put(key, value)
     Txn.delete(key) -> bool                Txn.cursor() -> Cursor
+    Txn.checkIntegrity(allocator) -> u64   entries, or error.Corrupt
     Txn.commit()  /  Txn.abort()
     Cursor.first/last/seek(key >=)/next/prev -> ?Entry, Cursor.close()
     Range{ .cursor, .start, .end }.next()  half-open [start, end)
 
 Store, Txn and Cursor are tagged unions; each call is a switch on the
-engine tag, so there is no vtable and no allocation per call.
+engine tag, so there is no vtable and no allocation per call. Tables and
+indexes are built on this interface as [[storage-rel|storage-rel trees]].
 
 Contract shared by both engines (enforced by src/storage/conformance_test.zig):
 
@@ -42,6 +44,9 @@ Contract shared by both engines (enforced by src/storage/conformance_test.zig):
 - A cursor in a write transaction keeps its place across put and delete.
 - next/prev on a fresh cursor behave like first/last. After a move returns
   null, seek again before moving.
+- DatabaseLocked means that another opener holds the lock (EAGAIN on every
+  system). Deadlock is separate (EDEADLK, LMDB Engine only): waiting for the
+  lock would never end.
 - Durability.full: commit returns after the data is on stable storage.
   normal: atomic, recent commits may be lost on power loss. off: no syncs.
 
@@ -113,6 +118,42 @@ Speed features (round 3):
 - Cursors in read transactions no longer copy each key for a possible
   re-seek; only write transactions can change the tree under a cursor.
 
+A put that fails after it has begun to change the tree (an I/O error in the
+middle of a page split) spoils its write transaction: every later read,
+write and check in it returns StorageFailure, and so does commit, which
+rolls back. The committed data stays as it was. A put that fails before it
+has changed anything, with ValueTooLarge for example, leaves the
+transaction usable.
+
+Store.openFiles opens a ZID database on vfs.File values the caller owns, in
+place of a path. The crash tests run on in-memory files this way.
+
+### Integrity check
+
+Txn.checkIntegrity checks the whole store as the transaction sees it, in a
+read or a write transaction, and returns the number of entries. It reads
+every page and fails with error.Corrupt.
+
+| Check | LMDB Engine | ZID Engine |
+| --- | --- | --- |
+| A forward and a backward scan find strictly ordered keys of a valid length | yes | yes |
+| Both scans find as many entries as the engine counts | yes | yes |
+| Checksum, page number and type of every page | no | yes |
+| Cells of a node lie in its cell area, do not overlap and add up with the dead bytes | no | yes |
+| Keys stay between the separators above them; all leaves are at one depth | no | yes |
+| The freelist has the length in the header; every page is reachable exactly once | no | yes |
+
+LMDB has no checksums and no public function that checks its pages, hence
+the difference. On ZID, src/storage/zid_check.zig does the page checks with
+its own reader of the nodes, which trusts nothing on a page;
+Txn.checkStructure of the ZID Engine returns the exact problem
+(zid_check.Problem) and page counts. A page this process has verified since
+the open is not hashed again, so the check finds damage in the file most
+reliably right after an open.
+
+The check walks the tree by recursion and needs memory for one page per level,
+and one bit per page of the file.
+
 ## Picking a backend
 
 - Build time: -Dlmdb=false removes the LMDB Engine (no C code, no libc);
@@ -145,7 +186,11 @@ power loss during the last write, simulated by snapshotting the main file
 and the log before close checkpoints, then cutting the log's tail) reopens
 with every earlier commit, drops the torn transaction as a whole, accepts
 new writes and survives a second reopen. The pager-level power-loss
-scenarios with fault injection are in src/pager/recovery_test.zig.
+scenarios with fault injection are in src/pager/recovery_test.zig, the same
+kind of scenarios for whole trees in src/storage/rel/crash_test.zig
+([[storage-rel#How to test]]). The crash tests of the storage layer end with
+the integrity check; tests in src/storage/zid_check.zig damage a database in
+every way the check knows and expect it to name the damage.
 
 ZID space checks (in src/storage/zid.zig): random puts and deletes with keys
 of very different lengths, at the smallest cache and with open cursors, while
@@ -171,7 +216,10 @@ neighbour page that cannot be read.
   keep RSS at the 64 MiB cache, at a lower scan speed. Single process, single transaction
   at a time; snapshot readers concurrent with a writer are not wired yet.
 - LMDB: map size is fixed at open; values are limited only by the map.
-- ZID crash coverage at the storage level is one torn-log scenario on real
-  files; random fault injection runs only at the pager level (MemFile).
+- ZID fault injection at the storage level runs on in-memory files
+  (MemFile); on real files there is one torn-log scenario. LMDB does its own
+  I/O, so no faults are injected there.
+- The integrity check is a library call; it is not wired to a tool or to SQL
+  yet (open question 27 in the plan).
 - The interface has no named sub-databases, duplicate keys or nested
   transactions yet; compression is a separate optional module (plan).
